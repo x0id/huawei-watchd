@@ -122,8 +122,19 @@ Sources/watchd/
       each time (both sides stay in sync).
 - [ ] Post-auth: encrypted-payload envelope (`0x7C/0x7D/0x7E`), then read BP / HR / sleep
 
-## Licensing note
+## License
 
-Protocol knowledge here is re-derived from public reverse-engineering. Gadgetbridge
-is **AGPL-3.0**; translating its code is a derivative work. Keep auth logic
-re-derived from protocol facts rather than copied.
+Licensed under the **Apache License, Version 2.0** — see [`LICENSE`](LICENSE).
+Copyright 2026 x0id.
+
+## Acknowledgments & clean-room note
+
+The Huawei Link Protocol facts used here — framing, TLV tags, the HiChain3
+algorithm and the firmware-shipped digest constants — were learned from
+[Gadgetbridge](https://gadgetbridge.org)'s public reverse-engineering and from a
+capture of the official pairing. Gadgetbridge is **AGPL-3.0**, and translating its
+code would make this a derivative work; this project therefore **re-derives the
+protocol facts and writes its own implementation — no Gadgetbridge code is copied.**
+Facts and interfaces are not themselves copyrightable, so this clean-room
+reimplementation is distributed under Apache-2.0 rather than AGPL. Thanks to the
+Gadgetbridge community for documenting the protocol.
