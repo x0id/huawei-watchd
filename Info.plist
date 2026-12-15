@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.watchd.cli</string>
+    <key>CFBundleName</key>
+    <string>watchd</string>
+    <key>CFBundleExecutable</key>
+    <string>watchd</string>
+    <!-- Required for CoreBluetooth; without this string macOS blocks Bluetooth
+         access and CBCentralManager never leaves the .unknown state. -->
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>watchd scans for and connects to the Huawei Watch D over Bluetooth LE.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>watchd scans for and connects to the Huawei Watch D over Bluetooth LE.</string>
+</dict>
+</plist>

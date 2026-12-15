@@ -1,0 +1,10 @@
+.build/
+*.log
+.swiftpm/
+*.xcodeproj
+.DS_Store
+Package.resolved
+
+# Local-only: decrypted capture of the user's own pairing (contains device
+# ids + handshake material that could derive the watch's key). Never publish.
+reference/
