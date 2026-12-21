@@ -49,6 +49,7 @@ func usage() -> Never {
       watchd bp <uuid|name-substring> [--timeout <s>]
       watchd hrv <uuid|name-substring> [--timeout <s>]
       watchd spo2 <uuid|name-substring> [--timeout <s>]
+      watchd skintemp <uuid|name-substring> [--timeout <s>]
 
     EXAMPLES:
       watchd scan                       # show likely Huawei devices (★)
@@ -64,6 +65,7 @@ func usage() -> Never {
       watchd bp "WATCH D"               # silent re-auth, read recorded blood-pressure history
       watchd hrv "WATCH D"              # silent re-auth, read recorded HRV (RMSSD) history
       watchd spo2 "WATCH D"             # silent re-auth, read recorded blood-oxygen (SpO2) history
+      watchd skintemp "WATCH D"         # silent re-auth, read recorded skin-temperature history
       watchd connect 1A2B3C4D-...-...   # match by CoreBluetooth id from scan
 
     NOTES:
@@ -223,6 +225,13 @@ case "spo2":
         log("spo2 needs a peripheral id or name substring.\n"); usage()
     }
     scanner = BLEScanner(mode: .spo2(target: target), timeout: timeout)
+
+case "skintemp":
+    let timeout = takeTimeout(default: 30) // silent re-auth + a P2P DataDictionarySync walk
+    guard let target = args.first(where: { !$0.hasPrefix("--") }) else {
+        log("skintemp needs a peripheral id or name substring.\n"); usage()
+    }
+    scanner = BLEScanner(mode: .skintemp(target: target), timeout: timeout)
 
 case "selftest":
     runSelfTest() // exits

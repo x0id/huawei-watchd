@@ -14,6 +14,7 @@ enum Mode {
     case bp(target: String)            // silent re-auth, fetch recorded blood pressure (P2P DataDictionarySync)
     case hrv(target: String)           // silent re-auth, fetch recorded HRV (P2P DataDictionarySync class 500044)
     case spo2(target: String)          // silent re-auth, fetch recorded SpO2 (FitnessData samples, bitmap2 bit 0x01)
+    case skintemp(target: String)      // silent re-auth, fetch recorded skin temperature (P2P DataDictionarySync class 400012)
 }
 
 /// Default phone model we present to the watch in SecurityNegotiation (tag 7).
@@ -88,7 +89,7 @@ final class BLEScanner: NSObject {
         case .scan: return nil
         case .connect(let t), .linkParams(let t), .secneg(let t), .pincode(let t),
              .pair(let t), .reconnect(let t), .battery(let t), .hr(let t), .bp(let t), .hrv(let t),
-             .spo2(let t): return t
+             .spo2(let t), .skintemp(let t): return t
         }
     }
 
@@ -97,7 +98,7 @@ final class BLEScanner: NSObject {
     /// bonded-peripheral retrieval path and skip GetPincode.
     private var silentAuth: Bool {
         switch mode {
-        case .reconnect, .battery, .hr, .bp, .hrv, .spo2: return true
+        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp: return true
         default: return false
         }
     }
@@ -225,7 +226,7 @@ final class BLEScanner: NSObject {
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
             exit(2)
-        case .bp, .hrv:
+        case .bp, .hrv, .skintemp:
             if dictReported { exit(0) }
             if postAuthSent {
                 log("\nThe \(dictLabel) sync request was sent but no complete reply arrived (\(Int(timeout))s).")
@@ -343,7 +344,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         // Remember the CoreBluetooth identifier so a later silent reconnect can retrieve
         // the bonded peripheral directly (it won't be advertising a scannable name).
         switch mode {
-        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2: Identity.savePeripheralId(peripheral.identifier)
+        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp: Identity.savePeripheralId(peripheral.identifier)
         default: break
         }
         peripheral.discoverServices(nil)
@@ -400,7 +401,7 @@ extension BLEScanner: CBPeripheralDelegate {
             log("\nGATT dump complete. Look for a service in the 0xFExx range with a")
             log("write-without-response + notify characteristic pair — that's the sync channel.")
             exit(0)
-        case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2:
+        case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp:
             beginLinkParams(peripheral)
         }
     }
@@ -524,7 +525,7 @@ extension BLEScanner {
             }
             interpretLinkParams(frame)
             switch mode {
-            case .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2:
+            case .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp:
                 sendSecurityNegotiation(fromLinkParams: frame)
                 return // wait for the SecurityNegotiation reply; don't exit
             default:
@@ -541,7 +542,7 @@ extension BLEScanner {
             case .pincode, .pair:
                 sendPinCodeRequest()
                 return // wait for the PinCode reply; don't exit
-            case .reconnect, .battery, .hr, .bp, .hrv, .spo2:
+            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp:
                 startReconnect()
                 return // silent modes skip GetPincode; go straight to HiChain op2
             default:
@@ -581,7 +582,7 @@ extension BLEScanner {
         // DataDictionarySync data push for the requested class.
         if !sessionKey.isEmpty, frame.service == 0x34 {
             switch mode {
-            case .bp, .hrv: onP2PDictSync(frame); return
+            case .bp, .hrv, .skintemp: onP2PDictSync(frame); return
             default: break
             }
         }
@@ -655,12 +656,20 @@ extension BLEScanner {
         default: break
         }
 
-        // bp/hrv fetch recorded class history over the P2P DataDictionarySync channel.
+        // bp/hrv/skintemp fetch recorded class history over the P2P DataDictionarySync channel.
         switch mode {
-        case .bp, .hrv:
+        case .bp, .hrv, .skintemp:
             postAuthSent = true
             log("\n── Reading \(dictLabel) (P2P DataDictionarySync) ──")
-            sendDictRequest(startMillis: 0)
+            // BP/HRV are logged sparsely, so walk the full stored history (start=0).
+            // Skin temperature is sampled every minute — bound it to a recent window
+            // so we don't pull (and print) days of per-minute data.
+            var startMillis: UInt64 = 0
+            if case .skintemp = mode {
+                let windowSeconds: TimeInterval = 6 * 3600
+                startMillis = UInt64(max(0, Date().timeIntervalSince1970 - windowSeconds)) * 1000
+            }
+            sendDictRequest(startMillis: startMillis)
             return
         default: break
         }
@@ -1012,13 +1021,15 @@ extension BLEScanner {
     private static let ddSrcFp   = "UniteDeviceManagement"
     private static let ddDstFp   = "SystemApp"
     // Data classes, sent as 3-byte big-endian values (as the app does).
-    private static let bpClass:  [UInt8] = [0x00, 0x27, 0x12]  // 10002  blood pressure
-    private static let hrvClass: [UInt8] = [0x07, 0xA1, 0x4C]  // 500044 heart-rate variability
+    private static let bpClass:   [UInt8] = [0x00, 0x27, 0x12]  // 10002  blood pressure
+    private static let hrvClass:  [UInt8] = [0x07, 0xA1, 0x4C]  // 500044 heart-rate variability
+    private static let tempClass: [UInt8] = [0x06, 0x1A, 0x8C]  // 400012 skin temperature
     // Sub-record metric ids (tag 0x09); values are 8-byte big-endian IEEE-754 doubles.
     private static let midSystolic:  UInt32 = 0x0000_07D6      // 2006
     private static let midDiastolic: UInt32 = 0x0000_07D7      // 2007
     private static let midPulse:     UInt32 = 0x0098_A069      // 10002537
     private static let midHrvRmssd:  UInt32 = 0x1DCE_141F      // 500044831 (RMSSD, ms)
+    private static let midSkinTemp:  UInt32 = 0x17D7_B48E      // 400012430 (skin temp, °C)
 
     private static func be8(_ v: UInt64) -> [UInt8] {
         (0..<8).reversed().map { UInt8((v >> UInt64($0 * 8)) & 0xFF) }
@@ -1029,16 +1040,18 @@ extension BLEScanner {
     /// The data class and human label for the current class-history mode.
     private var dictClassBytes: [UInt8] {
         switch mode {
-        case .bp:  return BLEScanner.bpClass
-        case .hrv: return BLEScanner.hrvClass
-        default:   return []
+        case .bp:       return BLEScanner.bpClass
+        case .hrv:      return BLEScanner.hrvClass
+        case .skintemp: return BLEScanner.tempClass
+        default:        return []
         }
     }
     private var dictLabel: String {
         switch mode {
-        case .bp:  return "blood pressure"
-        case .hrv: return "HRV"
-        default:   return "data"
+        case .bp:       return "blood pressure"
+        case .hrv:      return "HRV"
+        case .skintemp: return "skin temperature"
+        default:        return "data"
         }
     }
 
@@ -1161,6 +1174,22 @@ extension BLEScanner {
             if let l = rows.last {
                 let rmssd = Int((l.values[BLEScanner.midHrvRmssd] ?? 0).rounded())
                 log("\n💓 Latest: RMSSD \(rmssd) ms (\(when(l.ts)))")
+            }
+        case .skintemp:
+            let rows = sorted.filter { $0.values[BLEScanner.midSkinTemp] != nil }
+            if rows.isEmpty {
+                log("\n🌡️  No skin-temperature readings recorded on the watch (nothing to sync).")
+                log("   Skin temperature is sampled during continuous wear — wear the watch, then retry.")
+                scheduleExit(0); return
+            }
+            log("\n🌡️  Skin temperature — \(rows.count) reading(s):")
+            for r in rows {
+                let t = r.values[BLEScanner.midSkinTemp] ?? 0
+                log("   \(String(format: "%.1f", t)) °C   (\(when(r.ts)))")
+            }
+            if let l = rows.last {
+                let t = l.values[BLEScanner.midSkinTemp] ?? 0
+                log("\n🌡️  Latest: \(String(format: "%.1f", t)) °C (\(when(l.ts)))")
             }
         default:
             break
