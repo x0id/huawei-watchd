@@ -10,6 +10,7 @@ enum Mode {
     case pair(target: String)          // full HiChain3 pairing (…, GetPincode, then the PAKE)
     case reconnect(target: String)     // silent re-auth with the stored key (HiChain op2, no PIN)
     case battery(target: String)       // silent re-auth, then read the battery level and exit
+    case hr(target: String)            // silent re-auth, enable real-time HR, print the first reading
 }
 
 /// Default phone model we present to the watch in SecurityNegotiation (tag 7).
@@ -67,22 +68,25 @@ final class BLEScanner: NSObject {
     private var initQueue: [InitStep] = []
     private var initIndex = 0
     private var initGen = 0   // guards the per-step timeout against a reply that already advanced
+    private var hrReadings = 0 // HR readings decoded (hr mode)
+    private var hrExpectedFrames = 0 // sample-frame count reported by the watch (hr mode)
+    private var hrFrameCursor = -1   // current sample-frame index being fetched (hr mode)
 
     /// The target id/name for any mode that connects to one peripheral.
     private var targetString: String? {
         switch mode {
         case .scan: return nil
         case .connect(let t), .linkParams(let t), .secneg(let t), .pincode(let t),
-             .pair(let t), .reconnect(let t), .battery(let t): return t
+             .pair(let t), .reconnect(let t), .battery(let t), .hr(let t): return t
         }
     }
 
     /// True for the modes that re-authenticate silently with the stored key (HiChain
-    /// op2, no PIN, no on-watch confirm): reconnect and battery. They share the
+    /// op2, no PIN, no on-watch confirm): reconnect, battery and hr. They share the
     /// bonded-peripheral retrieval path and skip GetPincode.
     private var silentAuth: Bool {
         switch mode {
-        case .reconnect, .battery: return true
+        case .reconnect, .battery, .hr: return true
         default: return false
         }
     }
@@ -182,6 +186,18 @@ final class BLEScanner: NSObject {
                 exit(2)
             }
             log("\nTimed out before reading the battery (\(Int(timeout))s).")
+            if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
+            else { log("op2 was in progress but didn't complete.") }
+            if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
+            exit(2)
+        case .hr:
+            if hrReadings > 0 { exit(0) }
+            if postAuthSent {
+                log("\nThe fitness-history request was sent but no complete reply arrived (\(Int(timeout))s).")
+                log("The raw frames above show what the watch returned.")
+                exit(2)
+            }
+            log("\nTimed out before requesting HR history (\(Int(timeout))s).")
             if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
@@ -291,7 +307,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         // Remember the CoreBluetooth identifier so a later silent reconnect can retrieve
         // the bonded peripheral directly (it won't be advertising a scannable name).
         switch mode {
-        case .pair, .reconnect, .battery: Identity.savePeripheralId(peripheral.identifier)
+        case .pair, .reconnect, .battery, .hr: Identity.savePeripheralId(peripheral.identifier)
         default: break
         }
         peripheral.discoverServices(nil)
@@ -348,7 +364,7 @@ extension BLEScanner: CBPeripheralDelegate {
             log("\nGATT dump complete. Look for a service in the 0xFExx range with a")
             log("write-without-response + notify characteristic pair — that's the sync channel.")
             exit(0)
-        case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery:
+        case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr:
             beginLinkParams(peripheral)
         }
     }
@@ -472,7 +488,7 @@ extension BLEScanner {
             }
             interpretLinkParams(frame)
             switch mode {
-            case .secneg, .pincode, .pair, .reconnect, .battery:
+            case .secneg, .pincode, .pair, .reconnect, .battery, .hr:
                 sendSecurityNegotiation(fromLinkParams: frame)
                 return // wait for the SecurityNegotiation reply; don't exit
             default:
@@ -489,7 +505,7 @@ extension BLEScanner {
             case .pincode, .pair:
                 sendPinCodeRequest()
                 return // wait for the PinCode reply; don't exit
-            case .reconnect, .battery:
+            case .reconnect, .battery, .hr:
                 startReconnect()
                 return // silent modes skip GetPincode; go straight to HiChain op2
             default:
@@ -522,6 +538,15 @@ extension BLEScanner {
         // the watch sends on its own) drives the first-pair init sequence.
         if !sessionKey.isEmpty, frame.service == HuaweiFrame.serviceDeviceConfig {
             onPostAuthDeviceConfig(frame)
+            return
+        }
+
+        // hr mode: the real-time HR push arrives on a non-DeviceConfig service (likely
+        // FitnessData 0x07 or HeartRate 0x19) once we've enabled it. Inspect every such
+        // frame for a reading. (DeviceConfig frames went to onPostAuthDeviceConfig above,
+        // which also routes to the HR handler in hr mode.)
+        if case .hr = mode, !sessionKey.isEmpty {
+            onHeartRateHistory(frame)
             return
         }
 
@@ -567,6 +592,15 @@ extension BLEScanner {
         guard connecting != nil, writeChar != nil else {
             log("Lost the peripheral/write characteristic before the post-auth exchange. Aborting."); exit(8)
         }
+
+        // hr reads recorded samples reactively (count → newest frame), not via a fixed queue.
+        if case .hr = mode {
+            postAuthSent = true
+            log("\n── Reading recorded heart rate (FitnessData history) ──")
+            sendHRCount()
+            return
+        }
+
         log("\n── Post-auth channel (AES-GCM) — driving the first-pair init ──")
         log("  ⚠️  Leave the watch alone — do NOT disconnect it. Watch for a \"paired\" confirmation.")
 
@@ -650,6 +684,13 @@ extension BLEScanner {
     /// waiting on, log/parse it and advance; anything else the watch sends on its own
     /// is logged but does not advance the queue (so a stray poll can't derail us).
     private func onPostAuthDeviceConfig(_ frame: HuaweiFrame.Frame) {
+        // hr mode: should the watch ever push HR on the DeviceConfig service, route it
+        // to the HR handler too (the usual push is on 0x07/0x19, handled in dispatch).
+        if case .hr = mode {
+            onHeartRateHistory(frame)
+            return
+        }
+
         // Battery mode: the reply to GetBatteryLevel (01/08) carries the percentage in
         // tag 1 as a single byte. Print it and exit.
         if case .battery = mode, frame.command == HuaweiFrame.cmdBatteryLevel {
@@ -702,6 +743,157 @@ extension BLEScanner {
             log("  ↩ reply/event 0x\(String(frame.command, radix: 16)) "
                 + "(\(frame.tlvs.prefix(6).map { "t\($0.tag)=\($0.value.hexString)" }.joined(separator: " ")))")
         }
+    }
+
+    /// Window (seconds back from now) that `hr` queries for recorded HR samples.
+    private static let hrWindowSeconds: UInt32 = 6 * 3600
+
+    private static func be4(_ v: UInt32) -> [UInt8] {
+        [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+    }
+    private static func be2(_ v: Int) -> [UInt8] { [UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)] }
+
+    /// FitnessData "sample frame count" request (0x07/0x0a): empty 0x81, then the
+    /// [start,end] epoch window in tags 0x03/0x04 (byte-for-byte as the official app).
+    private func sendHRCount() {
+        let now = UInt32(Date().timeIntervalSince1970)
+        let start = now &- BLEScanner.hrWindowSeconds
+        let inner = HuaweiFrame.serializeTLVs([
+            HuaweiFrame.TLV(tag: 0x81, value: []),
+            HuaweiFrame.TLV(tag: 0x03, value: BLEScanner.be4(start)),
+            HuaweiFrame.TLV(tag: 0x04, value: BLEScanner.be4(now)),
+        ])
+        log("  → GetSampleFrameCount window=last \(BLEScanner.hrWindowSeconds/3600)h [\(start)..\(now)]")
+        sendEncryptedRaw(service: 0x07, command: 0x0A, inner: inner, label: "GetSampleFrameCount")
+    }
+
+    /// FitnessData "sample frame" request (0x07/0x0b): 0x81 container holding 0x02 = frame number.
+    private func sendHRFrame(_ number: Int) {
+        let inner = HuaweiFrame.serializeTLVs([
+            HuaweiFrame.TLV(tag: 0x81, value: HuaweiFrame.serializeTLVs([
+                HuaweiFrame.TLV(tag: 0x02, value: BLEScanner.be2(number)),
+            ])),
+        ])
+        log("  → GetSampleFrame #\(number)")
+        sendEncryptedRaw(service: 0x07, command: 0x0B, inner: inner, label: "GetSampleFrame#\(number)")
+    }
+
+    /// Drive the fitness-history read that backs `hr`. The watch records HR into
+    /// activity "sample frames"; we fetch the count, then the newest frame, and pull the
+    /// HR byte out of each sub-record's bitmap (bit 0x40). First-iteration verbose: it
+    /// dumps the decoded sub-records so the exact byte layout can be confirmed live.
+    private func onHeartRateHistory(_ frame: HuaweiFrame.Frame) {
+        func container(_ tlvs: [HuaweiFrame.TLV], _ tag: UInt8) -> [HuaweiFrame.TLV]? {
+            guard let v = tlvs.first(where: { $0.tag == tag })?.value else { return nil }
+            return HuaweiFrame.parseTLVs(v, from: 0)
+        }
+        if frame.command == 0x0A {   // sample-frame count
+            guard let c = container(frame.tlvs, 0x81),
+                  let cntBytes = c.first(where: { $0.tag == 0x02 })?.value else {
+                log("  (no count tag in 0x0a reply — see raw TLVs above)"); scheduleExit(2); return
+            }
+            let count = cntBytes.reduce(0) { ($0 << 8) | Int($1) }
+            log("\n  Recorded sample frames in window: \(count)")
+            if count == 0 {
+                log("  No HR samples recorded in the last \(BLEScanner.hrWindowSeconds/3600)h. Wear the watch a while, then retry.")
+                scheduleExit(0); return
+            }
+            hrExpectedFrames = count
+            // Frames are 0-indexed (0..count-1); walk newest→oldest and stop at the first
+            // frame that carries an HR sample.
+            hrFrameCursor = count - 1
+            fetchNextHRFrame()
+            return
+        }
+        if frame.command == 0x0B {   // sample-frame data (or an error for this index)
+            parseHRFrame(frame)
+            return
+        }
+        // Any other 0x07 reply (acks to our requests, etc.) — already logged raw above.
+    }
+
+    /// Request the frame at `hrFrameCursor`, or finish if we've walked past the oldest.
+    private func fetchNextHRFrame() {
+        if hrFrameCursor < 0 {
+            log("\n  No HR field found in any sample frame in the window.")
+            scheduleExit(hrReadings > 0 ? 0 : 2)
+            return
+        }
+        sendHRFrame(hrFrameCursor)
+    }
+
+    /// Decode a 0x07/0x0b sample frame: 0x81 → 0x03 base timestamp + repeated 0x84
+    /// sub-records { 0x05 minute-offset, 0x06 bitmap-encoded data }. HR = bitmap bit 0x40.
+    private func parseHRFrame(_ frame: HuaweiFrame.Frame) {
+        // An error for this index (e.g. 0x7f result) or a frame with no container: step to
+        // the next-older frame rather than giving up.
+        guard let outerV = frame.tlvs.first(where: { $0.tag == 0x81 })?.value else {
+            if let r = frame.tlvs.first(where: { $0.tag == HuaweiFrame.resultTag })?.value {
+                log("  (frame #\(hrFrameCursor): watch returned \(r.hexString), not data)")
+            } else {
+                log("  (frame #\(hrFrameCursor): no 0x81 container — see raw TLVs above)")
+            }
+            hrFrameCursor -= 1
+            fetchNextHRFrame()
+            return
+        }
+        let outer = HuaweiFrame.parseTLVs(outerV, from: 0)
+        let base = outer.first { $0.tag == 0x03 }?.value.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } ?? 0
+        let subs = outer.filter { $0.tag == 0x84 }
+        log("\n  Sample frame: base ts \(base), \(subs.count) sub-record(s)")
+        var latest: (ts: UInt32, hr: UInt8)? = nil
+        for s in subs {
+            let f = HuaweiFrame.parseTLVs(s.value, from: 0)
+            let offset = Int(f.first { $0.tag == 0x05 }?.value.first ?? 0)
+            let data = f.first { $0.tag == 0x06 }?.value ?? []
+            let ts = base &+ UInt32(offset) &* 60
+            let hr = decodeBitmapHR(data)
+            if let hr, hr > 0, ts >= (latest?.ts ?? 0) { latest = (ts, hr) }
+        }
+        if let l = latest {
+            let date = Date(timeIntervalSince1970: TimeInterval(l.ts))
+            let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm"
+            log("\n❤️  Heart rate: \(l.hr) bpm   (recorded \(fmt.string(from: date)))")
+            hrReadings += 1
+            scheduleExit(0)
+        } else {
+            // This frame carried no HR field; try the next-older frame.
+            hrFrameCursor -= 1
+            fetchNextHRFrame()
+        }
+    }
+
+    /// Decode a FitnessData sample's bitmap-packed data and return the heart-rate byte.
+    /// Layout (re-derived from Gadgetbridge, verified against the watch's own bytes):
+    ///   byte0 = bitmap1. If bit 0x80 is set, byte1 = bitmap2 and values start at byte2;
+    ///   otherwise values start at byte1. bitmap1 fields follow in ascending bit order —
+    ///   bits 0x20 and 0x40 are 1 byte each, every other bit is 2 bytes big-endian
+    ///   (0x02 steps, 0x04 calories, 0x08 distance, 0x40 heart rate). bitmap2 fields are
+    ///   1 byte each (0x01 SpO2, 0x02 resting HR). e.g. C0 02 34 00 → HR 0x34 = 52.
+    private func decodeBitmapHR(_ data: [UInt8]) -> UInt8? {
+        guard !data.isEmpty else { return nil }
+        let bmp1 = data[0]
+        var i = 1
+        if bmp1 & 0x80 != 0 {                 // bitmap2 present
+            guard data.count >= 2 else { return nil }
+            i = 2
+        }
+        func take(_ n: Int) -> [UInt8] {
+            guard i + n <= data.count else { i = data.count; return [] }
+            let r = Array(data[i..<i + n]); i += n; return r
+        }
+        var hr: UInt8? = nil
+        for bit: UInt8 in [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40] {
+            guard bmp1 & bit != 0 else { continue }
+            let width = (bit == 0x20 || bit == 0x40) ? 1 : 2
+            let v = take(width)
+            if bit == 0x40 { hr = v.first }
+        }
+        return hr
+    }
+
+    private func scheduleExit(_ code: Int32) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { exit(code) }
     }
 
     /// Reply to the watch's service-0x37 "configManager" request. Matched to the

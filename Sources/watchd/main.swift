@@ -45,6 +45,7 @@ func usage() -> Never {
       watchd pair <uuid|name-substring> [--timeout <s>]
       watchd reconnect <uuid|name-substring> [--timeout <s>]
       watchd battery <uuid|name-substring> [--timeout <s>]
+      watchd hr <uuid|name-substring> [--timeout <s>]
 
     EXAMPLES:
       watchd scan                       # show likely Huawei devices (★)
@@ -56,6 +57,7 @@ func usage() -> Never {
       watchd pair "WATCH D"             # full HiChain3 pairing (confirm on the watch!)
       watchd reconnect "WATCH D"        # silent re-auth with the stored key (no PIN)
       watchd battery "WATCH D"          # silent re-auth, then print the battery level
+      watchd hr "WATCH D"               # silent re-auth, read the latest recorded heart rate
       watchd connect 1A2B3C4D-...-...   # match by CoreBluetooth id from scan
 
     NOTES:
@@ -187,6 +189,13 @@ case "battery":
         log("battery needs a peripheral id or name substring.\n"); usage()
     }
     scanner = BLEScanner(mode: .battery(target: target), timeout: timeout)
+
+case "hr":
+    let timeout = takeTimeout(default: 30) // silent re-auth + a two-step history fetch
+    guard let target = args.first(where: { !$0.hasPrefix("--") }) else {
+        log("hr needs a peripheral id or name substring.\n"); usage()
+    }
+    scanner = BLEScanner(mode: .hr(target: target), timeout: timeout)
 
 case "selftest":
     runSelfTest() // exits
