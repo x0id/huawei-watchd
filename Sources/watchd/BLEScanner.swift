@@ -12,6 +12,8 @@ enum Mode {
     case battery(target: String)       // silent re-auth, then read the battery level and exit
     case hr(target: String)            // silent re-auth, enable real-time HR, print the first reading
     case bp(target: String)            // silent re-auth, fetch recorded blood pressure (P2P DataDictionarySync)
+    case hrv(target: String)           // silent re-auth, fetch recorded HRV (P2P DataDictionarySync class 500044)
+    case spo2(target: String)          // silent re-auth, fetch recorded SpO2 (FitnessData samples, bitmap2 bit 0x01)
 }
 
 /// Default phone model we present to the watch in SecurityNegotiation (tag 7).
@@ -71,19 +73,22 @@ final class BLEScanner: NSObject {
     private var initGen = 0   // guards the per-step timeout against a reply that already advanced
     private var hrReadings = 0 // HR readings decoded (hr mode)
     private var hrExpectedFrames = 0 // sample-frame count reported by the watch (hr mode)
-    private var hrFrameCursor = -1   // current sample-frame index being fetched (hr mode)
-    // bp mode (P2P DataDictionarySync, blood-pressure class 10002).
-    private var bpSeq: UInt16 = 1    // our P2P sequence counter
-    private var bpRequests = 0       // continuation requests sent (loop guard)
-    private var bpReported = false   // results printed / sync finished
-    private var bpRecords: [(ts: UInt32, sys: Int, dia: Int, pulse: Int)] = []
+    private var hrFrameCursor = -1   // current sample-frame index being fetched (hr/spo2 mode)
+    private var spo2Readings: [(ts: UInt32, value: UInt8)] = [] // collected SpO2 samples (spo2 mode)
+    private var spo2Reported = false // SpO2 results printed / scan finished
+    // bp/hrv modes (P2P DataDictionarySync class history).
+    private var dictSeq: UInt16 = 1  // our P2P sequence counter
+    private var dictRequests = 0     // continuation requests sent (loop guard)
+    private var dictReported = false // results printed / sync finished
+    private var dictRecords: [(ts: UInt32, values: [UInt32: Double])] = []
 
     /// The target id/name for any mode that connects to one peripheral.
     private var targetString: String? {
         switch mode {
         case .scan: return nil
         case .connect(let t), .linkParams(let t), .secneg(let t), .pincode(let t),
-             .pair(let t), .reconnect(let t), .battery(let t), .hr(let t), .bp(let t): return t
+             .pair(let t), .reconnect(let t), .battery(let t), .hr(let t), .bp(let t), .hrv(let t),
+             .spo2(let t): return t
         }
     }
 
@@ -92,7 +97,7 @@ final class BLEScanner: NSObject {
     /// bonded-peripheral retrieval path and skip GetPincode.
     private var silentAuth: Bool {
         switch mode {
-        case .reconnect, .battery, .hr, .bp: return true
+        case .reconnect, .battery, .hr, .bp, .hrv, .spo2: return true
         default: return false
         }
     }
@@ -208,15 +213,27 @@ final class BLEScanner: NSObject {
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
             exit(2)
-        case .bp:
-            if bpReported { exit(0) }
+        case .spo2:
+            if spo2Reported { exit(0) }
             if postAuthSent {
-                log("\nThe blood-pressure sync request was sent but no complete reply arrived (\(Int(timeout))s).")
+                log("\nThe fitness-history request was sent but the SpO2 scan didn't finish (\(Int(timeout))s).")
+                log("The raw frames above show what the watch returned.")
+                exit(2)
+            }
+            log("\nTimed out before requesting SpO2 history (\(Int(timeout))s).")
+            if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
+            else { log("op2 was in progress but didn't complete.") }
+            if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
+            exit(2)
+        case .bp, .hrv:
+            if dictReported { exit(0) }
+            if postAuthSent {
+                log("\nThe \(dictLabel) sync request was sent but no complete reply arrived (\(Int(timeout))s).")
                 log("The raw frames above show what the watch returned. If the watch never answered on")
                 log("service 0x34, the P2P channel may need more of the init sequence than reconnect sends.")
                 exit(2)
             }
-            log("\nTimed out before requesting blood pressure (\(Int(timeout))s).")
+            log("\nTimed out before requesting \(dictLabel) (\(Int(timeout))s).")
             if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
@@ -326,7 +343,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         // Remember the CoreBluetooth identifier so a later silent reconnect can retrieve
         // the bonded peripheral directly (it won't be advertising a scannable name).
         switch mode {
-        case .pair, .reconnect, .battery, .hr, .bp: Identity.savePeripheralId(peripheral.identifier)
+        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2: Identity.savePeripheralId(peripheral.identifier)
         default: break
         }
         peripheral.discoverServices(nil)
@@ -383,7 +400,7 @@ extension BLEScanner: CBPeripheralDelegate {
             log("\nGATT dump complete. Look for a service in the 0xFExx range with a")
             log("write-without-response + notify characteristic pair — that's the sync channel.")
             exit(0)
-        case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp:
+        case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2:
             beginLinkParams(peripheral)
         }
     }
@@ -507,7 +524,7 @@ extension BLEScanner {
             }
             interpretLinkParams(frame)
             switch mode {
-            case .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp:
+            case .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2:
                 sendSecurityNegotiation(fromLinkParams: frame)
                 return // wait for the SecurityNegotiation reply; don't exit
             default:
@@ -524,7 +541,7 @@ extension BLEScanner {
             case .pincode, .pair:
                 sendPinCodeRequest()
                 return // wait for the PinCode reply; don't exit
-            case .reconnect, .battery, .hr, .bp:
+            case .reconnect, .battery, .hr, .bp, .hrv, .spo2:
                 startReconnect()
                 return // silent modes skip GetPincode; go straight to HiChain op2
             default:
@@ -560,20 +577,24 @@ extension BLEScanner {
             return
         }
 
-        // bp mode: blood pressure arrives over the P2P transport (service 0x34), as a
-        // DataDictionarySync data push for class 10002.
-        if case .bp = mode, !sessionKey.isEmpty, frame.service == 0x34 {
-            onP2PBloodPressure(frame)
-            return
+        // bp/hrv modes: the data arrives over the P2P transport (service 0x34) as a
+        // DataDictionarySync data push for the requested class.
+        if !sessionKey.isEmpty, frame.service == 0x34 {
+            switch mode {
+            case .bp, .hrv: onP2PDictSync(frame); return
+            default: break
+            }
         }
 
         // hr mode: the real-time HR push arrives on a non-DeviceConfig service (likely
         // FitnessData 0x07 or HeartRate 0x19) once we've enabled it. Inspect every such
         // frame for a reading. (DeviceConfig frames went to onPostAuthDeviceConfig above,
         // which also routes to the HR handler in hr mode.)
-        if case .hr = mode, !sessionKey.isEmpty {
-            onHeartRateHistory(frame)
-            return
+        if !sessionKey.isEmpty {
+            switch mode {
+            case .hr, .spo2: onSampleHistory(frame); return
+            default: break
+            }
         }
 
         // Undocumented HarmonyOS "configManager" exchange (service 0x37): the watch
@@ -619,20 +640,29 @@ extension BLEScanner {
             log("Lost the peripheral/write characteristic before the post-auth exchange. Aborting."); exit(8)
         }
 
-        // hr reads recorded samples reactively (count → newest frame), not via a fixed queue.
-        if case .hr = mode {
+        // hr/spo2 read recorded FitnessData samples reactively (count → frames).
+        switch mode {
+        case .hr:
             postAuthSent = true
             log("\n── Reading recorded heart rate (FitnessData history) ──")
-            sendHRCount()
+            sendSampleCount()
             return
+        case .spo2:
+            postAuthSent = true
+            log("\n── Reading recorded blood oxygen (FitnessData history) ──")
+            sendSampleCount()
+            return
+        default: break
         }
 
-        // bp fetches recorded blood pressure over the P2P DataDictionarySync channel.
-        if case .bp = mode {
+        // bp/hrv fetch recorded class history over the P2P DataDictionarySync channel.
+        switch mode {
+        case .bp, .hrv:
             postAuthSent = true
-            log("\n── Reading blood pressure (P2P DataDictionarySync, class 10002) ──")
-            sendBPRequest(startMillis: 0)
+            log("\n── Reading \(dictLabel) (P2P DataDictionarySync) ──")
+            sendDictRequest(startMillis: 0)
             return
+        default: break
         }
 
         log("\n── Post-auth channel (AES-GCM) — driving the first-pair init ──")
@@ -718,11 +748,11 @@ extension BLEScanner {
     /// waiting on, log/parse it and advance; anything else the watch sends on its own
     /// is logged but does not advance the queue (so a stray poll can't derail us).
     private func onPostAuthDeviceConfig(_ frame: HuaweiFrame.Frame) {
-        // hr mode: should the watch ever push HR on the DeviceConfig service, route it
-        // to the HR handler too (the usual push is on 0x07/0x19, handled in dispatch).
-        if case .hr = mode {
-            onHeartRateHistory(frame)
-            return
+        // hr/spo2: should the watch ever push a sample on the DeviceConfig service, route
+        // it to the sample handler too (the usual replies are on 0x07, handled in dispatch).
+        switch mode {
+        case .hr, .spo2: onSampleHistory(frame); return
+        default: break
         }
 
         // Battery mode: the reply to GetBatteryLevel (01/08) carries the percentage in
@@ -779,7 +809,7 @@ extension BLEScanner {
         }
     }
 
-    /// Window (seconds back from now) that `hr` queries for recorded HR samples.
+    /// Window (seconds back from now) that `hr`/`spo2` query for recorded samples.
     private static let hrWindowSeconds: UInt32 = 6 * 3600
 
     private static func be4(_ v: UInt32) -> [UInt8] {
@@ -789,7 +819,7 @@ extension BLEScanner {
 
     /// FitnessData "sample frame count" request (0x07/0x0a): empty 0x81, then the
     /// [start,end] epoch window in tags 0x03/0x04 (byte-for-byte as the official app).
-    private func sendHRCount() {
+    private func sendSampleCount() {
         let now = UInt32(Date().timeIntervalSince1970)
         let start = now &- BLEScanner.hrWindowSeconds
         let inner = HuaweiFrame.serializeTLVs([
@@ -802,7 +832,7 @@ extension BLEScanner {
     }
 
     /// FitnessData "sample frame" request (0x07/0x0b): 0x81 container holding 0x02 = frame number.
-    private func sendHRFrame(_ number: Int) {
+    private func sendSampleFrame(_ number: Int) {
         let inner = HuaweiFrame.serializeTLVs([
             HuaweiFrame.TLV(tag: 0x81, value: HuaweiFrame.serializeTLVs([
                 HuaweiFrame.TLV(tag: 0x02, value: BLEScanner.be2(number)),
@@ -812,11 +842,13 @@ extension BLEScanner {
         sendEncryptedRaw(service: 0x07, command: 0x0B, inner: inner, label: "GetSampleFrame#\(number)")
     }
 
-    /// Drive the fitness-history read that backs `hr`. The watch records HR into
-    /// activity "sample frames"; we fetch the count, then the newest frame, and pull the
-    /// HR byte out of each sub-record's bitmap (bit 0x40). First-iteration verbose: it
-    /// dumps the decoded sub-records so the exact byte layout can be confirmed live.
-    private func onHeartRateHistory(_ frame: HuaweiFrame.Frame) {
+    private var sampleMetric: String { if case .spo2 = mode { return "SpO2" } else { return "HR" } }
+
+    /// Drive the FitnessData history read behind `hr` and `spo2`. The watch records
+    /// per-minute activity "sample frames"; we fetch the count, then the frames. `hr`
+    /// stops at the newest frame that carries a heart rate; `spo2` scans every frame
+    /// (SpO2 samples are sparse) and collects them all.
+    private func onSampleHistory(_ frame: HuaweiFrame.Frame) {
         func container(_ tlvs: [HuaweiFrame.TLV], _ tag: UInt8) -> [HuaweiFrame.TLV]? {
             guard let v = tlvs.first(where: { $0.tag == tag })?.value else { return nil }
             return HuaweiFrame.parseTLVs(v, from: 0)
@@ -829,36 +861,36 @@ extension BLEScanner {
             let count = cntBytes.reduce(0) { ($0 << 8) | Int($1) }
             log("\n  Recorded sample frames in window: \(count)")
             if count == 0 {
-                log("  No HR samples recorded in the last \(BLEScanner.hrWindowSeconds/3600)h. Wear the watch a while, then retry.")
+                log("  No \(sampleMetric) samples recorded in the last \(BLEScanner.hrWindowSeconds/3600)h. Wear the watch a while, then retry.")
                 scheduleExit(0); return
             }
             hrExpectedFrames = count
-            // Frames are 0-indexed (0..count-1); walk newest→oldest and stop at the first
-            // frame that carries an HR sample.
+            // Frames are 0-indexed (0..count-1); walk newest→oldest.
             hrFrameCursor = count - 1
-            fetchNextHRFrame()
+            fetchNextSampleFrame()
             return
         }
         if frame.command == 0x0B {   // sample-frame data (or an error for this index)
-            parseHRFrame(frame)
+            parseSampleFrame(frame)
             return
         }
         // Any other 0x07 reply (acks to our requests, etc.) — already logged raw above.
     }
 
     /// Request the frame at `hrFrameCursor`, or finish if we've walked past the oldest.
-    private func fetchNextHRFrame() {
+    private func fetchNextSampleFrame() {
         if hrFrameCursor < 0 {
+            if case .spo2 = mode { reportSpO2(); return }
             log("\n  No HR field found in any sample frame in the window.")
             scheduleExit(hrReadings > 0 ? 0 : 2)
             return
         }
-        sendHRFrame(hrFrameCursor)
+        sendSampleFrame(hrFrameCursor)
     }
 
     /// Decode a 0x07/0x0b sample frame: 0x81 → 0x03 base timestamp + repeated 0x84
-    /// sub-records { 0x05 minute-offset, 0x06 bitmap-encoded data }. HR = bitmap bit 0x40.
-    private func parseHRFrame(_ frame: HuaweiFrame.Frame) {
+    /// sub-records { 0x05 minute-offset, 0x06 bitmap-encoded data }.
+    private func parseSampleFrame(_ frame: HuaweiFrame.Frame) {
         // An error for this index (e.g. 0x7f result) or a frame with no container: step to
         // the next-older frame rather than giving up.
         guard let outerV = frame.tlvs.first(where: { $0.tag == 0x81 })?.value else {
@@ -868,49 +900,83 @@ extension BLEScanner {
                 log("  (frame #\(hrFrameCursor): no 0x81 container — see raw TLVs above)")
             }
             hrFrameCursor -= 1
-            fetchNextHRFrame()
+            fetchNextSampleFrame()
             return
         }
         let outer = HuaweiFrame.parseTLVs(outerV, from: 0)
         let base = outer.first { $0.tag == 0x03 }?.value.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } ?? 0
         let subs = outer.filter { $0.tag == 0x84 }
         log("\n  Sample frame: base ts \(base), \(subs.count) sub-record(s)")
-        var latest: (ts: UInt32, hr: UInt8)? = nil
+        var latestHR: (ts: UInt32, hr: UInt8)? = nil
         for s in subs {
             let f = HuaweiFrame.parseTLVs(s.value, from: 0)
             let offset = Int(f.first { $0.tag == 0x05 }?.value.first ?? 0)
             let data = f.first { $0.tag == 0x06 }?.value ?? []
             let ts = base &+ UInt32(offset) &* 60
-            let hr = decodeBitmapHR(data)
-            if let hr, hr > 0, ts >= (latest?.ts ?? 0) { latest = (ts, hr) }
+            let (hr, spo2) = decodeSample(data)
+            if let hr, hr > 0, ts >= (latestHR?.ts ?? 0) { latestHR = (ts, hr) }
+            if let spo2, spo2 > 0 { spo2Readings.append((ts: ts, value: spo2)) }
         }
-        if let l = latest {
+
+        if case .spo2 = mode {
+            // SpO2 is sparse — scan every frame, then report at the end.
+            hrFrameCursor -= 1
+            fetchNextSampleFrame()
+            return
+        }
+        // hr mode: stop at the newest frame that carried a heart rate.
+        if let l = latestHR {
             let date = Date(timeIntervalSince1970: TimeInterval(l.ts))
             let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm"
             log("\n❤️  Heart rate: \(l.hr) bpm   (recorded \(fmt.string(from: date)))")
             hrReadings += 1
             scheduleExit(0)
         } else {
-            // This frame carried no HR field; try the next-older frame.
             hrFrameCursor -= 1
-            fetchNextHRFrame()
+            fetchNextSampleFrame()
         }
     }
 
-    /// Decode a FitnessData sample's bitmap-packed data and return the heart-rate byte.
+    /// Print all SpO2 readings collected while scanning the sample frames, then exit.
+    private func reportSpO2() {
+        guard !spo2Reported else { return }
+        spo2Reported = true
+        if spo2Readings.isEmpty {
+            log("\n🫁 No SpO2 (blood-oxygen) readings in the last \(BLEScanner.hrWindowSeconds/3600)h.")
+            log("   SpO2 is recorded during a manual measurement or automatic monitoring — measure, then retry.")
+            scheduleExit(0); return
+        }
+        // De-duplicate by timestamp, newest last.
+        var byTs: [UInt32: UInt8] = [:]
+        for r in spo2Readings { byTs[r.ts] = r.value }
+        let sorted = byTs.sorted { $0.key < $1.key }
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        log("\n🫁 Blood oxygen (SpO₂) — \(sorted.count) reading(s):")
+        for (ts, v) in sorted {
+            log("   \(v)%   (\(fmt.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))))")
+        }
+        if let l = sorted.last {
+            log("\n🫁 Latest: \(l.value)% SpO₂ (\(fmt.string(from: Date(timeIntervalSince1970: TimeInterval(l.key)))))")
+        }
+        scheduleExit(0)
+    }
+
+    /// Decode a FitnessData sample's bitmap-packed data into its fields.
     /// Layout (re-derived from Gadgetbridge, verified against the watch's own bytes):
-    ///   byte0 = bitmap1. If bit 0x80 is set, byte1 = bitmap2 and values start at byte2;
-    ///   otherwise values start at byte1. bitmap1 fields follow in ascending bit order —
+    ///   byte0 = bitmap1. If bit 0x80 is set, byte1 = bitmap2 and the values start at byte2;
+    ///   otherwise the values start at byte1. bitmap1 fields follow in ascending bit order —
     ///   bits 0x20 and 0x40 are 1 byte each, every other bit is 2 bytes big-endian
-    ///   (0x02 steps, 0x04 calories, 0x08 distance, 0x40 heart rate). bitmap2 fields are
-    ///   1 byte each (0x01 SpO2, 0x02 resting HR). e.g. C0 02 34 00 → HR 0x34 = 52.
-    private func decodeBitmapHR(_ data: [UInt8]) -> UInt8? {
-        guard !data.isEmpty else { return nil }
+    ///   (0x02 steps, 0x04 calories, 0x08 distance, 0x40 heart rate). Then the bitmap2
+    ///   fields, 1 byte each (0x01 SpO2, 0x02 resting HR). e.g. C0 02 34 00 → HR 0x34 = 52;
+    ///   C0 03 37 5F 00 → HR 0x37 = 55, SpO2 0x5F = 95.
+    private func decodeSample(_ data: [UInt8]) -> (hr: UInt8?, spo2: UInt8?) {
+        guard !data.isEmpty else { return (nil, nil) }
         let bmp1 = data[0]
         var i = 1
+        var bmp2: UInt8? = nil
         if bmp1 & 0x80 != 0 {                 // bitmap2 present
-            guard data.count >= 2 else { return nil }
-            i = 2
+            guard data.count >= 2 else { return (nil, nil) }
+            bmp2 = data[1]; i = 2
         }
         func take(_ n: Int) -> [UInt8] {
             guard i + n <= data.count else { i = data.count; return [] }
@@ -923,26 +989,36 @@ extension BLEScanner {
             let v = take(width)
             if bit == 0x40 { hr = v.first }
         }
-        return hr
+        var spo2: UInt8? = nil
+        if let bmp2 {                         // bitmap2 fields are 1 byte each, after bitmap1's
+            for bit: UInt8 in [0x01, 0x02, 0x04, 0x08] {
+                guard bmp2 & bit != 0 else { continue }
+                let v = take(1)
+                if bit == 0x01 { spo2 = v.first }
+            }
+        }
+        return (hr, spo2)
     }
 
     private func scheduleExit(_ code: Int32) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { exit(code) }
     }
 
-    // MARK: - Blood pressure (P2P DataDictionarySync, class 10002)
+    // MARK: - DataDictionarySync reader (P2P class-based history: BP, HRV, …)
 
     // The DataDictionarySync P2P module: the app addresses it by these exact names.
     private static let ddModule  = "hw.unitedevice.datadictionarysync"
     private static let ddPackage = "hw.watch.health.filesync"
     private static let ddSrcFp   = "UniteDeviceManagement"
     private static let ddDstFp   = "SystemApp"
-    // Blood-pressure data class 10002, sent as a 3-byte big-endian value (as the app does).
-    private static let bpClass: [UInt8] = [0x00, 0x27, 0x12]
-    // BP sub-record metric ids (tag 0x09); values are 8-byte big-endian IEEE-754 doubles.
-    private static let midSystolic:  UInt32 = 0x0000_07D6
-    private static let midDiastolic: UInt32 = 0x0000_07D7
-    private static let midPulse:     UInt32 = 0x0098_A069
+    // Data classes, sent as 3-byte big-endian values (as the app does).
+    private static let bpClass:  [UInt8] = [0x00, 0x27, 0x12]  // 10002  blood pressure
+    private static let hrvClass: [UInt8] = [0x07, 0xA1, 0x4C]  // 500044 heart-rate variability
+    // Sub-record metric ids (tag 0x09); values are 8-byte big-endian IEEE-754 doubles.
+    private static let midSystolic:  UInt32 = 0x0000_07D6      // 2006
+    private static let midDiastolic: UInt32 = 0x0000_07D7      // 2007
+    private static let midPulse:     UInt32 = 0x0098_A069      // 10002537
+    private static let midHrvRmssd:  UInt32 = 0x1DCE_141F      // 500044831 (RMSSD, ms)
 
     private static func be8(_ v: UInt64) -> [UInt8] {
         (0..<8).reversed().map { UInt8((v >> UInt64($0 * 8)) & 0xFF) }
@@ -950,22 +1026,38 @@ extension BLEScanner {
     private static func u64be(_ b: [UInt8]) -> UInt64 { b.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) } }
     private static func u32be(_ b: [UInt8]) -> UInt32 { b.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } }
 
-    /// Send one DataDictionarySync request for the BP class over the P2P transport
-    /// (service 0x34 / command 0x01, GCM-sealed). `startMillis` is the history cursor;
-    /// the watch returns records after it, and we walk forward until it returns none.
-    private func sendBPRequest(startMillis: UInt64) {
-        bpRequests += 1
+    /// The data class and human label for the current class-history mode.
+    private var dictClassBytes: [UInt8] {
+        switch mode {
+        case .bp:  return BLEScanner.bpClass
+        case .hrv: return BLEScanner.hrvClass
+        default:   return []
+        }
+    }
+    private var dictLabel: String {
+        switch mode {
+        case .bp:  return "blood pressure"
+        case .hrv: return "HRV"
+        default:   return "data"
+        }
+    }
+
+    /// Send one DataDictionarySync request for the current mode's class over the P2P
+    /// transport (service 0x34 / command 0x01, GCM-sealed). `startMillis` is the history
+    /// cursor; the watch returns records after it, and we walk forward until none remain.
+    private func sendDictRequest(startMillis: UInt64) {
+        dictRequests += 1
         let endMillis = UInt64(Date().timeIntervalSince1970 * 1000) + 24 * 3600 * 1000
         let dict = HuaweiFrame.serializeTLVs([
             HuaweiFrame.TLV(tag: 0x01, value: [0x01]),                       // operation = 1
-            HuaweiFrame.TLV(tag: 0x02, value: BLEScanner.bpClass),           // data class 10002
+            HuaweiFrame.TLV(tag: 0x02, value: dictClassBytes),               // data class
             HuaweiFrame.TLV(tag: 0x05, value: BLEScanner.be8(startMillis)),  // start (ms)
             HuaweiFrame.TLV(tag: 0x06, value: BLEScanner.be8(endMillis)),    // end (ms)
         ])
         var payload: [UInt8] = [0x01]           // DataDictionarySync frame type byte
         payload.append(contentsOf: dict)
 
-        let seq = bpSeq; bpSeq &+= 1
+        let seq = dictSeq; dictSeq &+= 1
         let p2p = HuaweiFrame.serializeTLVs([
             HuaweiFrame.TLV(tag: 0x01, value: [0x02]),                              // cmdId = data
             HuaweiFrame.TLV(tag: 0x02, value: [UInt8(seq >> 8), UInt8(seq & 0xFF)]),// sequence
@@ -975,14 +1067,14 @@ extension BLEScanner {
             HuaweiFrame.TLV(tag: 0x06, value: Array(BLEScanner.ddDstFp.utf8)),      // dst fingerprint
             HuaweiFrame.TLV(tag: 0x07, value: payload),                            // data
         ])
-        log("  → BP sync request (class 10002, start=\(startMillis)ms, seq=\(seq))")
-        sendEncryptedRaw(service: 0x34, command: 0x01, inner: p2p, label: "P2P BP sync")
+        log("  → \(dictLabel) sync request (class 0x\(dictClassBytes.map { String(format: "%02x", $0) }.joined()), start=\(startMillis)ms, seq=\(seq))")
+        sendEncryptedRaw(service: 0x34, command: 0x01, inner: p2p, label: "P2P \(dictLabel) sync")
     }
 
-    /// Handle an incoming P2P (0x34) frame in bp mode. We only act on the watch's data
-    /// push (cmdId 2); its request-ack (cmdId 3) needs no reply. The data payload is a
-    /// DataDictionarySync block: type byte 0x01, then TLVs with the records in 0x83.
-    private func onP2PBloodPressure(_ frame: HuaweiFrame.Frame) {
+    /// Handle an incoming P2P (0x34) DataDictionarySync frame. We only act on the watch's
+    /// data push (cmdId 2); its request-ack (cmdId 3) needs no reply. The data payload is a
+    /// block: type byte 0x01, then TLVs with the records under container 0x83 → 0x84.
+    private func onP2PDictSync(_ frame: HuaweiFrame.Frame) {
         let cmdId = frame.tlvs.first { $0.tag == 0x01 }?.value.first ?? 0
         guard cmdId == 0x02 else { return }   // 0x03 = ack of our request; ignore
         guard let data = frame.tlvs.first(where: { $0.tag == 0x07 })?.value,
@@ -994,7 +1086,7 @@ extension BLEScanner {
         } ?? []
 
         if records.isEmpty {                  // no more data → done
-            reportBP()
+            reportDict()
             return
         }
 
@@ -1007,53 +1099,71 @@ extension BLEScanner {
                 if let v = fields.first(where: { $0.tag == t })?.value { maxMillis = max(maxMillis, BLEScanner.u64be(v)) }
             }
             guard let items = fields.first(where: { $0.tag == 0x87 })?.value else { continue }
-            var sys = 0, dia = 0, pulse = 0
+            var values: [UInt32: Double] = [:]
             for sub in HuaweiFrame.parseTLVs(items, from: 0) where sub.tag == 0x88 {
                 let f = HuaweiFrame.parseTLVs(sub.value, from: 0)
                 guard let midB = f.first(where: { $0.tag == 0x09 })?.value,
                       let valB = f.first(where: { $0.tag == 0x0A })?.value, valB.count == 8 else { continue }
-                let value = Double(bitPattern: BLEScanner.u64be(valB))
-                switch BLEScanner.u32be(midB) {
-                case BLEScanner.midSystolic:  sys = Int(value.rounded())
-                case BLEScanner.midDiastolic: dia = Int(value.rounded())
-                case BLEScanner.midPulse:     pulse = Int(value.rounded())
-                default: break
-                }
+                values[BLEScanner.u32be(midB)] = Double(bitPattern: BLEScanner.u64be(valB))
             }
-            if sys > 0 || dia > 0 {
-                bpRecords.append((ts: UInt32(tsMillis / 1000), sys: sys, dia: dia, pulse: pulse))
-            }
+            if !values.isEmpty { dictRecords.append((ts: UInt32(tsMillis / 1000), values: values)) }
         }
 
         // Continue from just past the newest record. Stop if the cursor can't advance
         // (watch returned only older/equal records) or after a sane request cap.
-        let next = maxMillis + 1000
-        if maxMillis == 0 || bpRequests >= 50 {
-            reportBP()
+        if maxMillis == 0 || dictRequests >= 50 {
+            reportDict()
         } else {
-            sendBPRequest(startMillis: next)
+            sendDictRequest(startMillis: maxMillis + 1000)
         }
     }
 
-    /// Print all blood-pressure readings collected this session, newest last, then exit.
-    private func reportBP() {
-        guard !bpReported else { return }
-        bpReported = true
-        if bpRecords.isEmpty {
-            log("\n🩸 No blood-pressure readings recorded on the watch (nothing to sync).")
-            scheduleExit(0)
-            return
-        }
-        let sorted = bpRecords.sorted { $0.ts < $1.ts }
+    /// Print the collected class-history readings for the current mode, then exit.
+    private func reportDict() {
+        guard !dictReported else { return }
+        dictReported = true
+        let sorted = dictRecords.sorted { $0.ts < $1.ts }
         let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm"
-        log("\n🩸 Blood pressure — \(sorted.count) reading(s):")
-        for r in sorted {
-            let when = fmt.string(from: Date(timeIntervalSince1970: TimeInterval(r.ts)))
-            log("   \(r.sys)/\(r.dia) mmHg   pulse \(r.pulse) bpm   (\(when))")
-        }
-        if let latest = sorted.last {
-            let when = fmt.string(from: Date(timeIntervalSince1970: TimeInterval(latest.ts)))
-            log("\n❤️  Latest: \(latest.sys)/\(latest.dia) mmHg, pulse \(latest.pulse) bpm (\(when))")
+        func when(_ ts: UInt32) -> String { fmt.string(from: Date(timeIntervalSince1970: TimeInterval(ts))) }
+
+        switch mode {
+        case .bp:
+            let rows = sorted.filter { $0.values[BLEScanner.midSystolic] != nil }
+            if rows.isEmpty {
+                log("\n🩸 No blood-pressure readings recorded on the watch (nothing to sync).")
+                scheduleExit(0); return
+            }
+            log("\n🩸 Blood pressure — \(rows.count) reading(s):")
+            for r in rows {
+                let sys = Int((r.values[BLEScanner.midSystolic] ?? 0).rounded())
+                let dia = Int((r.values[BLEScanner.midDiastolic] ?? 0).rounded())
+                let pulse = Int((r.values[BLEScanner.midPulse] ?? 0).rounded())
+                log("   \(sys)/\(dia) mmHg   pulse \(pulse) bpm   (\(when(r.ts)))")
+            }
+            if let l = rows.last {
+                let sys = Int((l.values[BLEScanner.midSystolic] ?? 0).rounded())
+                let dia = Int((l.values[BLEScanner.midDiastolic] ?? 0).rounded())
+                let pulse = Int((l.values[BLEScanner.midPulse] ?? 0).rounded())
+                log("\n❤️  Latest: \(sys)/\(dia) mmHg, pulse \(pulse) bpm (\(when(l.ts)))")
+            }
+        case .hrv:
+            let rows = sorted.filter { $0.values[BLEScanner.midHrvRmssd] != nil }
+            if rows.isEmpty {
+                log("\n💓 No HRV readings recorded on the watch (nothing to sync).")
+                log("   HRV is measured automatically during rest/sleep — wear the watch, then retry.")
+                scheduleExit(0); return
+            }
+            log("\n💓 Heart-rate variability (RMSSD) — \(rows.count) reading(s):")
+            for r in rows {
+                let rmssd = Int((r.values[BLEScanner.midHrvRmssd] ?? 0).rounded())
+                log("   \(rmssd) ms   (\(when(r.ts)))")
+            }
+            if let l = rows.last {
+                let rmssd = Int((l.values[BLEScanner.midHrvRmssd] ?? 0).rounded())
+                log("\n💓 Latest: RMSSD \(rmssd) ms (\(when(l.ts)))")
+            }
+        default:
+            break
         }
         scheduleExit(0)
     }
