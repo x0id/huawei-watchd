@@ -135,6 +135,7 @@ enum HuaweiFrame {
     static let cmdPinCode: UInt8 = 0x2C
     static let cmdHiChain: UInt8 = 0x28
     static let cmdProductInfo: UInt8 = 0x07   // GetProductInformation (first post-auth command)
+    static let cmdBatteryLevel: UInt8 = 0x08  // GetBatteryLevel (reply tag1 = percentage byte)
     static let cmdTime: UInt8 = 0x05          // SetTime (TimeRequest)
     static let cmdSupportedServices: UInt8 = 0x02 // GetSupportedServices (init finalizer)
     static let cmdWearStatus: UInt8 = 0x3D    // WearStatus (GetWearStatus)

@@ -9,6 +9,7 @@ enum Mode {
     case pincode(target: String)       // LinkParams, SecurityNegotiation, then GetPincode
     case pair(target: String)          // full HiChain3 pairing (…, GetPincode, then the PAKE)
     case reconnect(target: String)     // silent re-auth with the stored key (HiChain op2, no PIN)
+    case battery(target: String)       // silent re-auth, then read the battery level and exit
 }
 
 /// Default phone model we present to the watch in SecurityNegotiation (tag 7).
@@ -72,7 +73,17 @@ final class BLEScanner: NSObject {
         switch mode {
         case .scan: return nil
         case .connect(let t), .linkParams(let t), .secneg(let t), .pincode(let t),
-             .pair(let t), .reconnect(let t): return t
+             .pair(let t), .reconnect(let t), .battery(let t): return t
+        }
+    }
+
+    /// True for the modes that re-authenticate silently with the stored key (HiChain
+    /// op2, no PIN, no on-watch confirm): reconnect and battery. They share the
+    /// bonded-peripheral retrieval path and skip GetPincode.
+    private var silentAuth: Bool {
+        switch mode {
+        case .reconnect, .battery: return true
+        default: return false
         }
     }
 
@@ -164,6 +175,17 @@ final class BLEScanner: NSObject {
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
             exit(2)
+        case .battery:
+            if postAuthSent {
+                log("\nAuthenticated OK and the battery request was sent, but no reply arrived")
+                log("before the window closed (\(Int(timeout))s). Try again.")
+                exit(2)
+            }
+            log("\nTimed out before reading the battery (\(Int(timeout))s).")
+            if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
+            else { log("op2 was in progress but didn't complete.") }
+            if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
+            exit(2)
         }
     }
 
@@ -194,7 +216,7 @@ extension BLEScanner: CBCentralManagerDelegate {
                 // Silent reconnect: a bonded peripheral won't advertise a scannable name,
                 // so retrieve it directly — by the id saved at pairing, or as an already-
                 // connected Huawei (0xFE86) peripheral — instead of scanning.
-                if case .reconnect = mode {
+                if silentAuth {
                     let fe86 = CBUUID(string: "FE86")
                     var candidates: [CBPeripheral] = []
                     if let saved = Identity.loadPeripheralId() {
@@ -238,7 +260,7 @@ extension BLEScanner: CBCentralManagerDelegate {
             // On reconnect the watch no longer advertises its pairing name, so also
             // accept any peripheral advertising the Huawei sync service (0xFE86).
             var accept = matches(peripheral, advName: advName, target)
-            if !accept, case .reconnect = mode {
+            if !accept, silentAuth {
                 accept = serviceUUIDs.contains { $0.sixteenBit == 0xFE86 }
             }
             guard accept else { return }
@@ -269,7 +291,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         // Remember the CoreBluetooth identifier so a later silent reconnect can retrieve
         // the bonded peripheral directly (it won't be advertising a scannable name).
         switch mode {
-        case .pair, .reconnect: Identity.savePeripheralId(peripheral.identifier)
+        case .pair, .reconnect, .battery: Identity.savePeripheralId(peripheral.identifier)
         default: break
         }
         peripheral.discoverServices(nil)
@@ -326,7 +348,7 @@ extension BLEScanner: CBPeripheralDelegate {
             log("\nGATT dump complete. Look for a service in the 0xFExx range with a")
             log("write-without-response + notify characteristic pair — that's the sync channel.")
             exit(0)
-        case .linkParams, .secneg, .pincode, .pair, .reconnect:
+        case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery:
             beginLinkParams(peripheral)
         }
     }
@@ -450,7 +472,7 @@ extension BLEScanner {
             }
             interpretLinkParams(frame)
             switch mode {
-            case .secneg, .pincode, .pair, .reconnect:
+            case .secneg, .pincode, .pair, .reconnect, .battery:
                 sendSecurityNegotiation(fromLinkParams: frame)
                 return // wait for the SecurityNegotiation reply; don't exit
             default:
@@ -467,9 +489,9 @@ extension BLEScanner {
             case .pincode, .pair:
                 sendPinCodeRequest()
                 return // wait for the PinCode reply; don't exit
-            case .reconnect:
+            case .reconnect, .battery:
                 startReconnect()
-                return // reconnect skips GetPincode; go straight to HiChain op2
+                return // silent modes skip GetPincode; go straight to HiChain op2
             default:
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { exit(0) }
                 return
@@ -566,6 +588,9 @@ extension BLEScanner {
 
         if case .reconnect = mode {
             initQueue = [rep(0x01, 0x07, "GetProductInformation", "010002000500070012001b0009001d00")]
+        } else if case .battery = mode {
+            // The channel is already proven by op2; one GetBatteryLevel is all we need.
+            initQueue = [rep(0x01, 0x08, "GetBatteryLevel", "0100")]
         } else {
             // Stage 1: replay the official-app first-pair init (DeviceConfig + 0x1a/0x27
             // handshakes), in the captured order, with the captured payloads. SetTime /
@@ -604,6 +629,10 @@ extension BLEScanner {
                 log("\n  GetProductInformation sent; awaiting the watch's reply to confirm the stored key …")
                 return
             }
+            if case .battery = mode {
+                log("\n  GetBatteryLevel sent; awaiting the watch's reply …")
+                return
+            }
             log("\n  Init replay sent. Keeping the connection OPEN so the watch can finalize.")
             log("  Watch the device for a \"paired\"/\"connected\" confirmation; leave it connected,")
             log("  then press Ctrl-C once it confirms (or let it run to the timeout).")
@@ -621,6 +650,18 @@ extension BLEScanner {
     /// waiting on, log/parse it and advance; anything else the watch sends on its own
     /// is logged but does not advance the queue (so a stray poll can't derail us).
     private func onPostAuthDeviceConfig(_ frame: HuaweiFrame.Frame) {
+        // Battery mode: the reply to GetBatteryLevel (01/08) carries the percentage in
+        // tag 1 as a single byte. Print it and exit.
+        if case .battery = mode, frame.command == HuaweiFrame.cmdBatteryLevel {
+            if let level = frame.tlvs.first(where: { $0.tag == 0x01 })?.value.first {
+                log("\n🔋 Battery: \(level)%")
+            } else {
+                log("\n🔋 Battery reply received but no level in tag 1 — see raw TLVs above.")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(0) }
+            return
+        }
+
         if frame.command == HuaweiFrame.cmdProductInfo, !postAuthConfirmed {
             postAuthConfirmed = true
             func str(_ t: UInt8) -> String? {
