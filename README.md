@@ -4,8 +4,11 @@ Direct macOS ↔ **Huawei Watch D** client — a from-scratch effort to pair wit
 read data from the watch without the Huawei Health app, in the spirit of
 [Gadgetbridge](https://gadgetbridge.org).
 
-It began as a BLE explorer and now walks the Huawei Link Protocol handshake
-step by step, up to (so far) the security negotiation that selects the auth path.
+It began as a BLE explorer and now goes the whole way: it walks the Huawei Link
+Protocol handshake, completes HiChain3 pairing, reconnects silently with the
+stored key, and reads nine kinds of health data off the watch — heart rate,
+blood oxygen, blood pressure, HRV, skin temperature, steps, sleep, stress, and
+battery — all without the Huawei Health app or a Huawei account.
 
 ## Transport and auth (confirmed against the device)
 
@@ -68,9 +71,42 @@ dependencies, so it builds offline.
 # On success the long-term key is saved to ~/.watchd/secretkey:
 .build/debug/watchd pair "WATCH D"
 
-# Each mode self-terminates after a timeout (scan 15s, connect 25s, pair 60s):
+# Each mode self-terminates after a timeout (scan 15s, connect 25s, pair 90s):
 .build/debug/watchd scan --timeout 30
 ```
+
+### Reading data
+
+Once paired, every data command silently reconnects with the stored key (HiChain
+operationCode 2 — no PIN, no on-watch confirm), reads one kind of data, prints
+it, and exits. They all take a peripheral id or advertised-name substring, and an
+optional `--timeout <s>`:
+
+```sh
+.build/debug/watchd battery  "WATCH D"   # battery level
+.build/debug/watchd hr       "WATCH D"   # latest recorded heart rate
+.build/debug/watchd spo2     "WATCH D"   # recorded blood-oxygen (SpO2) history
+.build/debug/watchd bp       "WATCH D"   # recorded blood-pressure history
+.build/debug/watchd skintemp "WATCH D"   # recorded skin-temperature history
+.build/debug/watchd steps    "WATCH D"   # today's steps / calories / distance
+.build/debug/watchd sleep    "WATCH D"   # last night's sleep sessions
+.build/debug/watchd stress   "WATCH D"   # recorded stress readings (score + level)
+.build/debug/watchd hrv      "WATCH D"   # heart-rate variability (RMSSD + resting HR)
+```
+
+These ride three transports, all over the authenticated AES-GCM envelope:
+
+- **FitnessData (service `0x07`)** — battery, heart rate, SpO2, and step/calorie/
+  distance totals, read back from the watch's recorded samples.
+- **P2P DataDictionarySync (service `0x34`)** — blood pressure and skin
+  temperature, pulled as class-based history records.
+- **File download (service `0x2c`)** — sleep (`sleep_state.bin`), and stress +
+  HRV (both from `rrisqi_data.bin`, the R-R-interval file).
+
+> **Note on the bond:** opening the official Huawei Health app re-pairs the watch
+> and evicts watchd's stored key, so the next data command fails to reconnect.
+> Re-run `watchd pair` to recover, and keep the paired phone's Bluetooth off while
+> using watchd.
 
 ### Getting the watch to advertise
 
@@ -120,7 +156,17 @@ Sources/watchd/
 - [x] Silent reconnect (`watchd reconnect`) — HiChain operationCode 2 with the stored
       key, no PIN, no on-watch confirm. Ratchets: the key is re-derived and re-saved
       each time (both sides stay in sync).
-- [ ] Post-auth: encrypted-payload envelope (`0x7C/0x7D/0x7E`), then read BP / HR / sleep
+- [x] Post-auth: encrypted-payload envelope (`0x7C/0x7D/0x7E`) over the proven channel
+- [x] Data reads — all verified live against the watch:
+  - [x] `battery`, `hr`, `spo2` — FitnessData (`0x07`) recorded samples
+  - [x] `steps` — FitnessData activity totals (steps / calories / distance)
+  - [x] `bp`, `skintemp` — P2P DataDictionarySync (`0x34`) class history
+  - [x] `sleep` — `sleep_state.bin` file download (service `0x2c`)
+  - [x] `stress`, `hrv` — `rrisqi_data.bin` (RRI) file download (service `0x2c`)
+
+Not implemented — no data on this unit: **ECG** (region-locked off; absent from the
+watch menu) and **workouts** (device-measured, but only when you start a session;
+none recorded). Both would reuse the existing `0x2c` download path if data existed.
 
 ## License
 
