@@ -18,6 +18,7 @@ enum Mode {
     case steps(target: String)         // silent re-auth, read today's step/calorie/distance totals (FitnessData 0x07/0x03)
     case sleep(target: String)         // silent re-auth, download sleep_state.bin over service 0x2c, report sleep periods
     case stress(target: String)        // silent re-auth, download rrisqi_data.bin over service 0x2c, report stress readings
+    case monitor(target: String)       // silent re-auth, run the connect-time init, then idle and log every inbound frame (to see if the watch pushes new measurements)
 }
 
 /// Default phone model we present to the watch in SecurityNegotiation (tag 7).
@@ -96,6 +97,7 @@ final class BLEScanner: NSObject {
     private var sleepReported = false   // results printed / download finished (sleep)
     private var stressReported = false  // results printed / download finished (stress)
     private var hrvReported = false     // results printed / download finished (hrv, from the stress/RRI file)
+    private var pushCandidateCount = 0  // monitor mode: watch-initiated frames seen with no request from us
 
     /// The target id/name for any mode that connects to one peripheral.
     private var targetString: String? {
@@ -103,7 +105,8 @@ final class BLEScanner: NSObject {
         case .scan: return nil
         case .connect(let t), .linkParams(let t), .secneg(let t), .pincode(let t),
              .pair(let t), .reconnect(let t), .battery(let t), .hr(let t), .bp(let t), .hrv(let t),
-             .spo2(let t), .skintemp(let t), .steps(let t), .sleep(let t), .stress(let t): return t
+             .spo2(let t), .skintemp(let t), .steps(let t), .sleep(let t), .stress(let t),
+             .monitor(let t): return t
         }
     }
 
@@ -112,7 +115,7 @@ final class BLEScanner: NSObject {
     /// bonded-peripheral retrieval path and skip GetPincode.
     private var silentAuth: Bool {
         switch mode {
-        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress: return true
+        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress, .monitor: return true
         default: return false
         }
     }
@@ -301,6 +304,23 @@ final class BLEScanner: NSObject {
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
             exit(2)
+        case .monitor:
+            if postAuthSent {
+                log("\n── Monitor window elapsed (\(Int(timeout))s) ──")
+                log("  Saw \(pushCandidateCount) candidate push frame(s) (⚡️ above): watch-initiated, no request from us.")
+                if pushCandidateCount == 0 {
+                    log("  None arrived. Either the watch doesn't push to us, or a push needs a registration")
+                    log("  step we didn't perform. A poll-based sync (the recommended design) is unaffected.")
+                } else {
+                    log("  → the watch DOES push new frames to a connected companion. Push-based sync is viable.")
+                }
+                exit(0)
+            }
+            log("\nTimed out before the monitor channel was authenticated (\(Int(timeout))s).")
+            if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
+            else { log("op2 was in progress but didn't complete.") }
+            if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
+            exit(2)
         }
     }
 
@@ -406,7 +426,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         // Remember the CoreBluetooth identifier so a later silent reconnect can retrieve
         // the bonded peripheral directly (it won't be advertising a scannable name).
         switch mode {
-        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress: Identity.savePeripheralId(peripheral.identifier)
+        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress, .monitor: Identity.savePeripheralId(peripheral.identifier)
         default: break
         }
         peripheral.discoverServices(nil)
@@ -464,7 +484,7 @@ extension BLEScanner: CBPeripheralDelegate {
             log("write-without-response + notify characteristic pair — that's the sync channel.")
             exit(0)
         case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp,
-             .steps, .sleep, .stress:
+             .steps, .sleep, .stress, .monitor:
             beginLinkParams(peripheral)
         }
     }
@@ -598,7 +618,7 @@ extension BLEScanner {
             interpretLinkParams(frame)
             switch mode {
             case .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp,
-                 .steps, .sleep, .stress:
+                 .steps, .sleep, .stress, .monitor:
                 sendSecurityNegotiation(fromLinkParams: frame)
                 return // wait for the SecurityNegotiation reply; don't exit
             default:
@@ -615,7 +635,7 @@ extension BLEScanner {
             case .pincode, .pair:
                 sendPinCodeRequest()
                 return // wait for the PinCode reply; don't exit
-            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress:
+            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress, .monitor:
                 startReconnect()
                 return // silent modes skip GetPincode; go straight to HiChain op2
             default:
@@ -649,6 +669,15 @@ extension BLEScanner {
         if !sessionKey.isEmpty, frame.service == HuaweiFrame.serviceDeviceConfig {
             onPostAuthDeviceConfig(frame)
             return
+        }
+
+        // monitor mode: once authenticated and the init has gone quiet, any non-config
+        // frame the watch sends is something we did NOT request — a candidate push. Flag
+        // it loudly (it's already fully logged by handle()). 0x37 still gets answered below.
+        if case .monitor = mode, !sessionKey.isEmpty,
+           frame.service != HuaweiFrame.serviceDeviceConfig, frame.service != 0x37 {
+            pushCandidateCount += 1
+            log("  ⚡️ MONITOR: watch sent service \(hx(frame.service)) / command \(hx(frame.command)) with NO request from us — candidate push (#\(pushCandidateCount))")
         }
 
         // bp/hrv modes: the data arrives over the P2P transport (service 0x34) as a
@@ -778,8 +807,14 @@ extension BLEScanner {
         default: break
         }
 
-        log("\n── Post-auth channel (AES-GCM) — driving the first-pair init ──")
-        log("  ⚠️  Leave the watch alone — do NOT disconnect it. Watch for a \"paired\" confirmation.")
+        if case .monitor = mode {
+            log("\n── Monitor: running the connect-time init, then idling to watch for pushes ──")
+            log("  Once the init settles (≈15s), TAKE A BP READING ON THE WATCH. Any frame flagged")
+            log("  ⚡️ below is watch-initiated with no request from us — that's a push.")
+        } else {
+            log("\n── Post-auth channel (AES-GCM) — driving the first-pair init ──")
+            log("  ⚠️  Leave the watch alone — do NOT disconnect it. Watch for a \"paired\" confirmation.")
+        }
 
         func b(_ hex: String) -> [UInt8] {
             var out: [UInt8] = []; var it = hex.startIndex
