@@ -16,6 +16,7 @@ enum Mode {
     case spo2(target: String)          // silent re-auth, fetch recorded SpO2 (FitnessData samples, bitmap2 bit 0x01)
     case skintemp(target: String)      // silent re-auth, fetch recorded skin temperature (P2P DataDictionarySync class 400012)
     case steps(target: String)         // silent re-auth, read today's step/calorie/distance totals (FitnessData 0x07/0x03)
+    case sleep(target: String)         // silent re-auth, download sleep_state.bin over service 0x2c, report sleep periods
 }
 
 /// Default phone model we present to the watch in SecurityNegotiation (tag 7).
@@ -84,6 +85,14 @@ final class BLEScanner: NSObject {
     private var dictReported = false // results printed / sync finished
     private var dictRecords: [(ts: UInt32, values: [UInt32: Double])] = []
     private var stepsReported = false // FitnessTotals printed (steps mode)
+    // sleep mode (file download of sleep_state.bin over service 0x2c).
+    private var fileId: UInt8 = 0       // the watch's handle for the file being downloaded
+    private var fileSize = 0            // total bytes, from the Init response
+    private var fileMaxBlock = 0        // max bytes per RequestBlock, from the FileInfo response
+    private var fileBuf: [UInt8] = []   // reassembled file bytes
+    private var fileReqOffset = 0       // offset of the current RequestBlock
+    private var fileReqSize = 0         // size of the current RequestBlock
+    private var sleepReported = false   // results printed / download finished
 
     /// The target id/name for any mode that connects to one peripheral.
     private var targetString: String? {
@@ -91,7 +100,7 @@ final class BLEScanner: NSObject {
         case .scan: return nil
         case .connect(let t), .linkParams(let t), .secneg(let t), .pincode(let t),
              .pair(let t), .reconnect(let t), .battery(let t), .hr(let t), .bp(let t), .hrv(let t),
-             .spo2(let t), .skintemp(let t), .steps(let t): return t
+             .spo2(let t), .skintemp(let t), .steps(let t), .sleep(let t): return t
         }
     }
 
@@ -100,7 +109,7 @@ final class BLEScanner: NSObject {
     /// bonded-peripheral retrieval path and skip GetPincode.
     private var silentAuth: Bool {
         switch mode {
-        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps: return true
+        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep: return true
         default: return false
         }
     }
@@ -253,6 +262,18 @@ final class BLEScanner: NSObject {
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
             exit(2)
+        case .sleep:
+            if sleepReported { exit(0) }
+            if postAuthSent {
+                log("\nThe sleep download started but didn't finish (\(Int(timeout))s).")
+                log("Got \(fileBuf.count)/\(fileSize) bytes. The raw frames above show what the watch returned.")
+                exit(2)
+            }
+            log("\nTimed out before starting the sleep download (\(Int(timeout))s).")
+            if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
+            else { log("op2 was in progress but didn't complete.") }
+            if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
+            exit(2)
         }
     }
 
@@ -358,7 +379,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         // Remember the CoreBluetooth identifier so a later silent reconnect can retrieve
         // the bonded peripheral directly (it won't be advertising a scannable name).
         switch mode {
-        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps: Identity.savePeripheralId(peripheral.identifier)
+        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep: Identity.savePeripheralId(peripheral.identifier)
         default: break
         }
         peripheral.discoverServices(nil)
@@ -416,7 +437,7 @@ extension BLEScanner: CBPeripheralDelegate {
             log("write-without-response + notify characteristic pair — that's the sync channel.")
             exit(0)
         case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp,
-             .steps:
+             .steps, .sleep:
             beginLinkParams(peripheral)
         }
     }
@@ -502,6 +523,15 @@ extension BLEScanner {
 
     private func handle(_ frameIn: HuaweiFrame.Frame) {
         var frame = frameIn
+        // File-download block (service 0x2c / command 0x05): the decrypted body is a RAW
+        // record (fileId ‖ offset ‖ unknown ‖ data), not TLVs — decrypt to raw bytes and
+        // hand it straight to the file reader, bypassing the TLV path below.
+        if !sessionKey.isEmpty, frame.service == 0x2C, frame.command == 0x05,
+           frame.tlvs.contains(where: { $0.tag == HuaweiFrame.tagCryptoCipherText }) {
+            if let raw = try? HuaweiFrame.decryptInnerRaw(frame, key: sessionKey) {
+                onFileBlock(raw); return
+            }
+        }
         // Post-auth: if this frame is an AES-GCM envelope (tag 0x7E) and we hold a
         // session key, decrypt it in place so the real inner TLVs are dispatched.
         // service/command stay in the clear header, so they're already correct.
@@ -541,7 +571,7 @@ extension BLEScanner {
             interpretLinkParams(frame)
             switch mode {
             case .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp,
-                 .steps:
+                 .steps, .sleep:
                 sendSecurityNegotiation(fromLinkParams: frame)
                 return // wait for the SecurityNegotiation reply; don't exit
             default:
@@ -558,7 +588,7 @@ extension BLEScanner {
             case .pincode, .pair:
                 sendPinCodeRequest()
                 return // wait for the PinCode reply; don't exit
-            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps:
+            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep:
                 startReconnect()
                 return // silent modes skip GetPincode; go straight to HiChain op2
             default:
@@ -601,6 +631,12 @@ extension BLEScanner {
             case .bp, .hrv, .skintemp: onP2PDictSync(frame); return
             default: break
             }
+        }
+
+        // sleep mode: the file-download handshake (Init/FileInfo/Complete) rides service
+        // 0x2c. Block data (0x2c/0x05) was already handled raw in handle() above.
+        if !sessionKey.isEmpty, frame.service == 0x2C {
+            if case .sleep = mode { onFileDownload(frame); return }
         }
 
         // hr mode: the real-time HR push arrives on a non-DeviceConfig service (likely
@@ -674,6 +710,11 @@ extension BLEScanner {
             postAuthSent = true
             log("\n── Reading today's activity totals (FitnessData) ──")
             sendFitnessTotals()
+            return
+        case .sleep:
+            postAuthSent = true
+            log("\n── Downloading sleep summary (sleep_state.bin over service 0x2c) ──")
+            startSleepDownload()
             return
         default: break
         }
@@ -1028,6 +1069,177 @@ extension BLEScanner {
             log("   Distance:  \(distance) m")
         }
         log("   Calories:  \(calories) kcal")
+        scheduleExit(0)
+    }
+
+    // MARK: - Sleep reader — file download of sleep_state.bin over service 0x2c
+    //
+    // The computed sleep summary the watch displays is NOT in the FitnessData activity
+    // frames (those only carry per-minute motion markers). It is a small on-watch file,
+    // sleep_state.bin, pulled over Huawei's file-download service (0x2c). The flow the
+    // official app uses (verified from a capture) is:
+    //   TX 0x01 FileDownloadInit(name, fileType, window) → RX fileSize + fileId
+    //   TX 0x03 FileInfo(fileId)                         → RX maxBlockSize
+    //   TX 0x04 RequestBlock(fileId, offset, size)       → RX 0x05 BlockResponse(s)
+    //   … repeat 0x04 until the whole file is in …
+    //   TX 0x06 FileDownloadComplete(fileId, status)
+    // Each 0x05 block is GCM-sealed with the session key (handled in handle()); its
+    // decrypted body is raw: fileId(1) ‖ offset(4 BE) ‖ unknown(1) ‖ data.
+    // sleep_state.bin is a list of 16-byte little-endian records: startTime(4), endTime(4),
+    // then 8 bytes we don't decode. Each record is one sleep period; total = Σ(end−start).
+
+    private static let fileTypeSleepState: UInt8 = 0x0e  // FileDownloadService2C.FileType
+    private static let sleepWindowSeconds: UInt32 = 7 * 24 * 3600
+
+    /// Begin downloading sleep_state.bin: send FileDownloadInit (0x2c/0x01).
+    private func startSleepDownload() {
+        let now = UInt32(Date().timeIntervalSince1970)
+        let start = now &- BLEScanner.sleepWindowSeconds
+        let name = Array("sleep_state.bin".utf8)
+        let inner = HuaweiFrame.serializeTLVs([
+            HuaweiFrame.TLV(tag: 0x01, value: name),
+            HuaweiFrame.TLV(tag: 0x02, value: [BLEScanner.fileTypeSleepState]),
+            HuaweiFrame.TLV(tag: 0x04, value: [0, 0, 0, 0]),
+            HuaweiFrame.TLV(tag: 0x05, value: BLEScanner.be4(start)),
+            HuaweiFrame.TLV(tag: 0x06, value: BLEScanner.be4(now)),
+        ])
+        log("  → FileDownloadInit sleep_state.bin window=last \(BLEScanner.sleepWindowSeconds/3600)h")
+        sendEncryptedRaw(service: 0x2C, command: 0x01, inner: inner, label: "FileDownloadInit")
+    }
+
+    /// Handle the non-block file-download replies (Init 0x01, FileInfo 0x03, Complete 0x06).
+    private func onFileDownload(_ frame: HuaweiFrame.Frame) {
+        func u(_ tag: UInt8) -> Int { frame.tlvs.first { $0.tag == tag }?.value.reduce(0) { ($0 << 8) | Int($1) } ?? 0 }
+        switch frame.command {
+        case 0x01: // Init response: fileId (0x03), fileSize (0x04)
+            fileId = UInt8(truncatingIfNeeded: u(0x03))
+            fileSize = u(0x04)
+            log("\n  sleep_state.bin: fileId 0x\(String(format: "%02x", fileId)), \(fileSize) bytes")
+            if fileSize == 0 { reportSleep(); return }
+            // FileInfo request: fileId + the four empty/zero fields the app sends.
+            let inner = HuaweiFrame.serializeTLVs([
+                HuaweiFrame.TLV(tag: 0x01, value: [fileId]),
+                HuaweiFrame.TLV(tag: 0x02, value: [0]),
+                HuaweiFrame.TLV(tag: 0x03, value: [0, 0]),
+                HuaweiFrame.TLV(tag: 0x04, value: [0, 0, 0, 0]),
+                HuaweiFrame.TLV(tag: 0x05, value: [0]),
+            ])
+            sendEncryptedRaw(service: 0x2C, command: 0x03, inner: inner, label: "FileInfo")
+        case 0x03: // FileInfo response: maxBlockSize (0x04)
+            fileMaxBlock = u(0x04)
+            if fileMaxBlock <= 0 { fileMaxBlock = fileSize }
+            log("  max block size \(fileMaxBlock)")
+            requestNextFileChunk()
+        case 0x06: // Complete ack — the file is already in; report.
+            parseAndReportSleep()
+        default:
+            break
+        }
+    }
+
+    /// Request the next slice of the file, or send Complete if we have it all.
+    private func requestNextFileChunk() {
+        if fileBuf.count >= fileSize { sendFileComplete(); return }
+        fileReqOffset = fileBuf.count
+        fileReqSize = min(fileMaxBlock, fileSize - fileReqOffset)
+        let inner = HuaweiFrame.serializeTLVs([
+            HuaweiFrame.TLV(tag: 0x01, value: [fileId]),
+            HuaweiFrame.TLV(tag: 0x02, value: BLEScanner.be4(UInt32(fileReqOffset))),
+            HuaweiFrame.TLV(tag: 0x03, value: BLEScanner.be4(UInt32(fileReqSize))),
+        ])
+        log("  → RequestBlock offset \(fileReqOffset) size \(fileReqSize)")
+        sendEncryptedRaw(service: 0x2C, command: 0x04, inner: inner, label: "RequestBlock")
+    }
+
+    /// A decrypted 0x2c/0x05 block: fileId(1) ‖ offset(4 BE) ‖ unknown(1) ‖ data.
+    private func onFileBlock(_ raw: [UInt8]) {
+        guard raw.count >= 6 else { return }
+        let offset = (Int(raw[1]) << 24) | (Int(raw[2]) << 16) | (Int(raw[3]) << 8) | Int(raw[4])
+        let data = Array(raw[6...])
+        // Blocks arrive in order; append when the offset lines up, else pad/ignore.
+        if offset == fileBuf.count {
+            fileBuf.append(contentsOf: data)
+        } else if offset < fileBuf.count {
+            return // duplicate / overlap — ignore
+        } else {
+            return // gap — shouldn't happen for in-order transfer
+        }
+        if fileBuf.count >= fileSize {
+            sendFileComplete()
+        } else if fileBuf.count >= fileReqOffset + fileReqSize {
+            requestNextFileChunk() // finished this slice; ask for the next
+        }
+    }
+
+    private func sendFileComplete() {
+        let inner = HuaweiFrame.serializeTLVs([
+            HuaweiFrame.TLV(tag: 0x01, value: [fileId]),
+            HuaweiFrame.TLV(tag: 0x02, value: [0x01]), // status = OK
+        ])
+        log("  → FileDownloadComplete (\(fileBuf.count) bytes received)")
+        sendEncryptedRaw(service: 0x2C, command: 0x06, inner: inner, label: "FileDownloadComplete")
+        // Don't wait for the ack — the bytes are all here; report now.
+        parseAndReportSleep()
+    }
+
+    /// Parse sleep_state.bin (16-byte little-endian records) and print the sleep periods.
+    private func parseAndReportSleep() {
+        guard !sleepReported else { return }
+        var periods: [(start: UInt32, end: UInt32)] = []
+        var i = 0
+        func le32(_ o: Int) -> UInt32 {
+            UInt32(fileBuf[o]) | (UInt32(fileBuf[o+1]) << 8) | (UInt32(fileBuf[o+2]) << 16) | (UInt32(fileBuf[o+3]) << 24)
+        }
+        while i + 16 <= fileBuf.count {
+            let start = le32(i), end = le32(i + 4)
+            if end > start { periods.append((start, end)) }
+            i += 16
+        }
+        reportSleep(periods)
+    }
+
+    private func reportSleep(_ periods: [(start: UInt32, end: UInt32)] = []) {
+        guard !sleepReported else { return }
+        sleepReported = true
+        if periods.isEmpty {
+            log("\n😴 No sleep recorded in the last \(BLEScanner.sleepWindowSeconds/86400) days.")
+            log("   Sleep is tracked automatically — wear the watch overnight, then retry.")
+            scheduleExit(0); return
+        }
+        let sorted = periods.sorted { $0.start < $1.start }
+
+        // Group the raw periods into sleep sessions: a gap of more than 3 hours between
+        // one period's end and the next's start starts a new session (so a night's blocks
+        // fold into one total, and a daytime nap stands on its own).
+        let sessionGap: UInt32 = 3 * 3600
+        var sessions: [[(start: UInt32, end: UInt32)]] = []
+        for p in sorted {
+            if var last = sessions.last, let prevEnd = last.last?.end, p.start <= prevEnd &+ sessionGap {
+                last.append(p); sessions[sessions.count - 1] = last
+            } else {
+                sessions.append([p])
+            }
+        }
+
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        let hm = DateFormatter(); hm.dateFormat = "HH:mm"
+        func fmtDur(_ s: Int) -> String { "\(s / 3600)h\(String(format: "%02d", (s % 3600) / 60))m" }
+        func asleep(_ s: [(start: UInt32, end: UInt32)]) -> Int { s.reduce(0) { $0 + Int($1.end - $1.start) } }
+
+        log("\n😴 Sleep — \(sessions.count) session(s) over the last \(BLEScanner.sleepWindowSeconds/86400) days:")
+        for sess in sessions {
+            guard let first = sess.first, let last = sess.last else { continue }
+            let slept = asleep(sess)
+            let s = Date(timeIntervalSince1970: TimeInterval(first.start))
+            let e = Date(timeIntervalSince1970: TimeInterval(last.end))
+            let tag = slept < 3600 ? "   (nap)" : ""
+            log("   \(fmt.string(from: s)) → \(hm.string(from: e))   \(fmtDur(slept))\(tag)")
+        }
+        if let night = sessions.last, let first = night.first, let last = night.last {
+            let s = Date(timeIntervalSince1970: TimeInterval(first.start))
+            let e = Date(timeIntervalSince1970: TimeInterval(last.end))
+            log("\n💤 Most recent: \(fmtDur(asleep(night))) asleep (\(fmt.string(from: s)) → \(hm.string(from: e)))")
+        }
         scheduleExit(0)
     }
 

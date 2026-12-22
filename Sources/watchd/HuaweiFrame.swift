@@ -200,6 +200,17 @@ enum HuaweiFrame {
         return parseTLVs(plaintext, from: 0)
     }
 
+    /// Like `decryptInner`, but returns the raw plaintext bytes without parsing them as
+    /// TLVs. Used for the file-download BlockResponse (0x2c/0x05), whose decrypted body
+    /// is a raw `fileId ‖ offset ‖ unknown ‖ data` record, not a TLV list.
+    static func decryptInnerRaw(_ frame: Frame, key: [UInt8]) throws -> [UInt8]? {
+        guard let cipher = frame.tlvs.first(where: { $0.tag == tagCryptoCipherText })?.value,
+              let iv = frame.tlvs.first(where: { $0.tag == tagCryptoInitVector })?.value else {
+            return nil
+        }
+        return try HuaweiCrypto.aesGcmDecrypt(cipher, key: key, nonce: iv, aad: [])
+    }
+
     /// GetProductInformation inner TLVs: a set of empty request tags (non-AW path).
     static func productInfoRequestTLVs() -> [TLV] {
         let tags: [UInt8] = [0x01, 0x02, 0x07, 0x09, 0x0A, 0x11, 0x12, 0x16,
