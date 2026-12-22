@@ -17,6 +17,7 @@ enum Mode {
     case skintemp(target: String)      // silent re-auth, fetch recorded skin temperature (P2P DataDictionarySync class 400012)
     case steps(target: String)         // silent re-auth, read today's step/calorie/distance totals (FitnessData 0x07/0x03)
     case sleep(target: String)         // silent re-auth, download sleep_state.bin over service 0x2c, report sleep periods
+    case stress(target: String)        // silent re-auth, download rrisqi_data.bin over service 0x2c, report stress readings
 }
 
 /// Default phone model we present to the watch in SecurityNegotiation (tag 7).
@@ -92,7 +93,8 @@ final class BLEScanner: NSObject {
     private var fileBuf: [UInt8] = []   // reassembled file bytes
     private var fileReqOffset = 0       // offset of the current RequestBlock
     private var fileReqSize = 0         // size of the current RequestBlock
-    private var sleepReported = false   // results printed / download finished
+    private var sleepReported = false   // results printed / download finished (sleep)
+    private var stressReported = false  // results printed / download finished (stress)
 
     /// The target id/name for any mode that connects to one peripheral.
     private var targetString: String? {
@@ -100,7 +102,7 @@ final class BLEScanner: NSObject {
         case .scan: return nil
         case .connect(let t), .linkParams(let t), .secneg(let t), .pincode(let t),
              .pair(let t), .reconnect(let t), .battery(let t), .hr(let t), .bp(let t), .hrv(let t),
-             .spo2(let t), .skintemp(let t), .steps(let t), .sleep(let t): return t
+             .spo2(let t), .skintemp(let t), .steps(let t), .sleep(let t), .stress(let t): return t
         }
     }
 
@@ -109,7 +111,7 @@ final class BLEScanner: NSObject {
     /// bonded-peripheral retrieval path and skip GetPincode.
     private var silentAuth: Bool {
         switch mode {
-        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep: return true
+        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress: return true
         default: return false
         }
     }
@@ -274,6 +276,18 @@ final class BLEScanner: NSObject {
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
             exit(2)
+        case .stress:
+            if stressReported { exit(0) }
+            if postAuthSent {
+                log("\nThe stress download started but didn't finish (\(Int(timeout))s).")
+                log("Got \(fileBuf.count)/\(fileSize) bytes. The raw frames above show what the watch returned.")
+                exit(2)
+            }
+            log("\nTimed out before starting the stress download (\(Int(timeout))s).")
+            if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
+            else { log("op2 was in progress but didn't complete.") }
+            if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
+            exit(2)
         }
     }
 
@@ -379,7 +393,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         // Remember the CoreBluetooth identifier so a later silent reconnect can retrieve
         // the bonded peripheral directly (it won't be advertising a scannable name).
         switch mode {
-        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep: Identity.savePeripheralId(peripheral.identifier)
+        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress: Identity.savePeripheralId(peripheral.identifier)
         default: break
         }
         peripheral.discoverServices(nil)
@@ -437,7 +451,7 @@ extension BLEScanner: CBPeripheralDelegate {
             log("write-without-response + notify characteristic pair — that's the sync channel.")
             exit(0)
         case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp,
-             .steps, .sleep:
+             .steps, .sleep, .stress:
             beginLinkParams(peripheral)
         }
     }
@@ -571,7 +585,7 @@ extension BLEScanner {
             interpretLinkParams(frame)
             switch mode {
             case .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp,
-                 .steps, .sleep:
+                 .steps, .sleep, .stress:
                 sendSecurityNegotiation(fromLinkParams: frame)
                 return // wait for the SecurityNegotiation reply; don't exit
             default:
@@ -588,7 +602,7 @@ extension BLEScanner {
             case .pincode, .pair:
                 sendPinCodeRequest()
                 return // wait for the PinCode reply; don't exit
-            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep:
+            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress:
                 startReconnect()
                 return // silent modes skip GetPincode; go straight to HiChain op2
             default:
@@ -636,7 +650,10 @@ extension BLEScanner {
         // sleep mode: the file-download handshake (Init/FileInfo/Complete) rides service
         // 0x2c. Block data (0x2c/0x05) was already handled raw in handle() above.
         if !sessionKey.isEmpty, frame.service == 0x2C {
-            if case .sleep = mode { onFileDownload(frame); return }
+            switch mode {
+            case .sleep, .stress: onFileDownload(frame); return
+            default: break
+            }
         }
 
         // hr mode: the real-time HR push arrives on a non-DeviceConfig service (likely
@@ -714,7 +731,12 @@ extension BLEScanner {
         case .sleep:
             postAuthSent = true
             log("\n── Downloading sleep summary (sleep_state.bin over service 0x2c) ──")
-            startSleepDownload()
+            startFileDownload()
+            return
+        case .stress:
+            postAuthSent = true
+            log("\n── Downloading stress data (rrisqi_data.bin over service 0x2c) ──")
+            startFileDownload()
             return
         default: break
         }
@@ -1088,23 +1110,41 @@ extension BLEScanner {
     // sleep_state.bin is a list of 16-byte little-endian records: startTime(4), endTime(4),
     // then 8 bytes we don't decode. Each record is one sleep period; total = Σ(end−start).
 
-    private static let fileTypeSleepState: UInt8 = 0x0e  // FileDownloadService2C.FileType
-    private static let sleepWindowSeconds: UInt32 = 7 * 24 * 3600
+    private static let fileTypeSleepState: UInt8 = 0x0e  // FileDownloadService2C.FileType.SLEEP_STATE
+    private static let fileTypeRri: UInt8        = 0x10  // FileDownloadService2C.FileType.RRI (stress)
 
-    /// Begin downloading sleep_state.bin: send FileDownloadInit (0x2c/0x01).
-    private func startSleepDownload() {
+    /// The file to fetch, its FileType byte, and how far back to ask, per download mode.
+    private var downloadFile: (name: String, type: UInt8, window: UInt32)? {
+        switch mode {
+        case .sleep:  return ("sleep_state.bin", BLEScanner.fileTypeSleepState, 7 * 24 * 3600)
+        case .stress: return ("rrisqi_data.bin", BLEScanner.fileTypeRri, 24 * 3600)
+        default:      return nil
+        }
+    }
+
+    /// Begin a file download: send FileDownloadInit (0x2c/0x01) for the current mode's file.
+    private func startFileDownload() {
+        guard let f = downloadFile else { return }
         let now = UInt32(Date().timeIntervalSince1970)
-        let start = now &- BLEScanner.sleepWindowSeconds
-        let name = Array("sleep_state.bin".utf8)
+        let start = now &- f.window
         let inner = HuaweiFrame.serializeTLVs([
-            HuaweiFrame.TLV(tag: 0x01, value: name),
-            HuaweiFrame.TLV(tag: 0x02, value: [BLEScanner.fileTypeSleepState]),
+            HuaweiFrame.TLV(tag: 0x01, value: Array(f.name.utf8)),
+            HuaweiFrame.TLV(tag: 0x02, value: [f.type]),
             HuaweiFrame.TLV(tag: 0x04, value: [0, 0, 0, 0]),
             HuaweiFrame.TLV(tag: 0x05, value: BLEScanner.be4(start)),
             HuaweiFrame.TLV(tag: 0x06, value: BLEScanner.be4(now)),
         ])
-        log("  → FileDownloadInit sleep_state.bin window=last \(BLEScanner.sleepWindowSeconds/3600)h")
+        log("  → FileDownloadInit \(f.name) window=last \(f.window / 3600)h")
         sendEncryptedRaw(service: 0x2C, command: 0x01, inner: inner, label: "FileDownloadInit")
+    }
+
+    /// Parse the completed download and print results, routed by mode.
+    private func finishFileDownload() {
+        switch mode {
+        case .sleep:  parseAndReportSleep()
+        case .stress: parseAndReportStress()
+        default:      break
+        }
     }
 
     /// Handle the non-block file-download replies (Init 0x01, FileInfo 0x03, Complete 0x06).
@@ -1114,8 +1154,8 @@ extension BLEScanner {
         case 0x01: // Init response: fileId (0x03), fileSize (0x04)
             fileId = UInt8(truncatingIfNeeded: u(0x03))
             fileSize = u(0x04)
-            log("\n  sleep_state.bin: fileId 0x\(String(format: "%02x", fileId)), \(fileSize) bytes")
-            if fileSize == 0 { reportSleep(); return }
+            log("\n  \(downloadFile?.name ?? "file"): fileId 0x\(String(format: "%02x", fileId)), \(fileSize) bytes")
+            if fileSize == 0 { finishFileDownload(); return }
             // FileInfo request: fileId + the four empty/zero fields the app sends.
             let inner = HuaweiFrame.serializeTLVs([
                 HuaweiFrame.TLV(tag: 0x01, value: [fileId]),
@@ -1131,7 +1171,7 @@ extension BLEScanner {
             log("  max block size \(fileMaxBlock)")
             requestNextFileChunk()
         case 0x06: // Complete ack — the file is already in; report.
-            parseAndReportSleep()
+            finishFileDownload()
         default:
             break
         }
@@ -1179,7 +1219,7 @@ extension BLEScanner {
         log("  → FileDownloadComplete (\(fileBuf.count) bytes received)")
         sendEncryptedRaw(service: 0x2C, command: 0x06, inner: inner, label: "FileDownloadComplete")
         // Don't wait for the ack — the bytes are all here; report now.
-        parseAndReportSleep()
+        finishFileDownload()
     }
 
     /// Parse sleep_state.bin (16-byte little-endian records) and print the sleep periods.
@@ -1202,7 +1242,7 @@ extension BLEScanner {
         guard !sleepReported else { return }
         sleepReported = true
         if periods.isEmpty {
-            log("\n😴 No sleep recorded in the last \(BLEScanner.sleepWindowSeconds/86400) days.")
+            log("\n😴 No sleep recorded in the last \((downloadFile?.window ?? 0)/86400) days.")
             log("   Sleep is tracked automatically — wear the watch overnight, then retry.")
             scheduleExit(0); return
         }
@@ -1226,7 +1266,7 @@ extension BLEScanner {
         func fmtDur(_ s: Int) -> String { "\(s / 3600)h\(String(format: "%02d", (s % 3600) / 60))m" }
         func asleep(_ s: [(start: UInt32, end: UInt32)]) -> Int { s.reduce(0) { $0 + Int($1.end - $1.start) } }
 
-        log("\n😴 Sleep — \(sessions.count) session(s) over the last \(BLEScanner.sleepWindowSeconds/86400) days:")
+        log("\n😴 Sleep — \(sessions.count) session(s) over the last \((downloadFile?.window ?? 0)/86400) days:")
         for sess in sessions {
             guard let first = sess.first, let last = sess.last else { continue }
             let slept = asleep(sess)
@@ -1239,6 +1279,70 @@ extension BLEScanner {
             let s = Date(timeIntervalSince1970: TimeInterval(first.start))
             let e = Date(timeIntervalSince1970: TimeInterval(last.end))
             log("\n💤 Most recent: \(fmtDur(asleep(night))) asleep (\(fmt.string(from: s)) → \(hm.string(from: e)))")
+        }
+        scheduleExit(0)
+    }
+
+    // MARK: - Stress reader — rrisqi_data.bin (fileType 0x10) over service 0x2c
+    //
+    // The stress file is big-endian: an 8-byte fileSize, 2-byte bitmap, 2-byte version,
+    // reserved up to offset 48, then 66-byte entries (only version 3 is understood):
+    //   startTime(4 s), endTime(4 s), algorithm(4), score(1, 0–99), level(1, 1–4),
+    //   cFlag(1), type(1), accFlag(1), ppgFlag(1), then 12 floats (ignored).
+    // Huawei stress bands: 1 relaxed, 2 normal, 3 medium, 4 high.
+
+    private func stressLevelName(_ level: UInt8) -> String {
+        switch level {
+        case 1: return "relaxed"
+        case 2: return "normal"
+        case 3: return "medium"
+        case 4: return "high"
+        default: return "?"
+        }
+    }
+
+    private func parseAndReportStress() {
+        guard !stressReported else { return }
+        var readings: [(ts: UInt32, score: UInt8, level: UInt8)] = []
+        func be32(_ o: Int) -> UInt32 {
+            (UInt32(fileBuf[o]) << 24) | (UInt32(fileBuf[o+1]) << 16) | (UInt32(fileBuf[o+2]) << 8) | UInt32(fileBuf[o+3])
+        }
+        if fileBuf.count >= 12 {
+            let version = (Int(fileBuf[10]) << 8) | Int(fileBuf[11])
+            if version != 3 {
+                log("  (stress file version \(version) — only version 3 is understood; not parsing)")
+            }
+        }
+        var i = 48
+        while i + 66 <= fileBuf.count {
+            let start = be32(i), end = be32(i + 4)
+            let score = fileBuf[i + 12], level = fileBuf[i + 13]
+            i += 66
+            if start == 0 || end == 0 { continue }
+            readings.append((ts: end, score: score, level: level))
+        }
+        reportStress(readings)
+    }
+
+    private func reportStress(_ readings: [(ts: UInt32, score: UInt8, level: UInt8)]) {
+        guard !stressReported else { return }
+        stressReported = true
+        if readings.isEmpty {
+            log("\n🧠 No stress readings recorded in the last 24h.")
+            log("   Automatic stress tracking (and a one-time calibration) must be enabled on the watch.")
+            scheduleExit(0); return
+        }
+        let sorted = readings.sorted { $0.ts < $1.ts }
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        log("\n🧠 Stress — \(sorted.count) reading(s) over the last 24h:")
+        for r in sorted {
+            log("   \(fmt.string(from: Date(timeIntervalSince1970: TimeInterval(r.ts))))   \(String(format: "%3d", Int(r.score)))   \(stressLevelName(r.level))")
+        }
+        let scores = sorted.map { Int($0.score) }
+        let avg = scores.reduce(0, +) / scores.count
+        log("\n   Range \(scores.min()!)–\(scores.max()!), average \(avg)")
+        if let l = sorted.last {
+            log("🧠 Latest: \(l.score) (\(stressLevelName(l.level))) at \(fmt.string(from: Date(timeIntervalSince1970: TimeInterval(l.ts))))")
         }
         scheduleExit(0)
     }
