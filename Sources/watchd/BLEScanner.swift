@@ -44,6 +44,8 @@ final class BLEScanner: NSObject {
     private var central: CBCentralManager!
     private let mode: Mode
     private let timeout: TimeInterval
+    private let incremental: Bool   // --incremental: resume from the stored cursor, then advance it
+    private let resetCursor: Bool   // --reset-cursor: forget this metric's cursor before pulling
 
     // Keep strong references to peripherals we connect to; CoreBluetooth won't.
     private var connecting: CBPeripheral?
@@ -86,6 +88,7 @@ final class BLEScanner: NSObject {
     private var dictRequests = 0     // continuation requests sent (loop guard)
     private var dictReported = false // results printed / sync finished
     private var dictRecords: [(ts: UInt32, values: [UInt32: Double])] = []
+    private var dictMaxMillisSeen: UInt64 = 0 // newest record ts (ms) across the dict walk (for the cursor)
     private var stepsReported = false // FitnessTotals printed (steps mode)
     // sleep mode (file download of sleep_state.bin over service 0x2c).
     private var fileId: UInt8 = 0       // the watch's handle for the file being downloaded
@@ -120,13 +123,51 @@ final class BLEScanner: NSObject {
         }
     }
 
-    init(mode: Mode, timeout: TimeInterval) {
+    init(mode: Mode, timeout: TimeInterval, incremental: Bool = false, resetCursor: Bool = false) {
         self.mode = mode
         self.timeout = timeout
+        self.incremental = incremental
+        self.resetCursor = resetCursor
         super.init()
     }
 
+    /// The per-metric cursor key for modes that support incremental (start-time) pulls.
+    /// nil for modes with no start-time control (steps snapshot, file downloads, auth, …).
+    private var cursorMetric: String? {
+        switch mode {
+        case .hr:       return "hr"
+        case .spo2:     return "spo2"
+        case .bp:       return "bp"
+        case .skintemp: return "skintemp"
+        default:        return nil
+        }
+    }
+
+    /// Effective start timestamp (Unix seconds) for a pull: the stored cursor + 1s when
+    /// `--incremental` is set and a cursor exists, otherwise `fallback` (the mode's usual
+    /// window). Overlap at the boundary is fine — downstream writes are timestamp-idempotent.
+    private func incrementalStart(default fallback: UInt32) -> UInt32 {
+        guard incremental, let metric = cursorMetric else { return fallback }
+        if let c = Identity.loadCursor(metric) {
+            log("  (incremental: resuming \(metric) from cursor \(c), \(Date(timeIntervalSince1970: TimeInterval(c))))")
+            return c >= UInt32.max ? c : c + 1
+        }
+        log("  (incremental: no \(metric) cursor yet — full window this run, a cursor will be set after)")
+        return fallback
+    }
+
+    /// Persist the newest timestamp pulled, so the next `--incremental` run resumes past it.
+    private func advanceCursor(toNewest ts: UInt32) {
+        guard incremental, let metric = cursorMetric else { return }
+        Identity.saveCursor(metric, ts)
+        log("  (cursor \(metric) → \(ts))")
+    }
+
     func start() {
+        if resetCursor, let metric = cursorMetric {
+            Identity.clearCursor(metric)
+            log("Cursor for \(metric) cleared — this run falls back to the default window.")
+        }
         // Arm a watchdog on a background thread FIRST. If the Bluetooth stack is
         // unreachable (e.g. a sandbox with no access to bluetoothd), creating the
         // CBCentralManager below can block the main thread indefinitely; a global-queue
@@ -797,11 +838,12 @@ extension BLEScanner {
             // BP is logged sparsely, so walk the full stored history (start=0).
             // Skin temperature is sampled every minute — bound it to a recent window
             // so we don't pull (and print) days of per-minute data.
-            var startMillis: UInt64 = 0
+            // --incremental overrides either default with the stored cursor.
+            var fallbackSec: UInt32 = 0           // bp: full history
             if case .skintemp = mode {
-                let windowSeconds: TimeInterval = 6 * 3600
-                startMillis = UInt64(max(0, Date().timeIntervalSince1970 - windowSeconds)) * 1000
+                fallbackSec = UInt32(max(0, Date().timeIntervalSince1970 - 6 * 3600))
             }
+            let startMillis = UInt64(incrementalStart(default: fallbackSec)) * 1000
             sendDictRequest(startMillis: startMillis)
             return
         default: break
@@ -970,13 +1012,13 @@ extension BLEScanner {
     /// [start,end] epoch window in tags 0x03/0x04 (byte-for-byte as the official app).
     private func sendSampleCount() {
         let now = UInt32(Date().timeIntervalSince1970)
-        let start = now &- BLEScanner.hrWindowSeconds
+        let start = incrementalStart(default: now &- BLEScanner.hrWindowSeconds)
         let inner = HuaweiFrame.serializeTLVs([
             HuaweiFrame.TLV(tag: 0x81, value: []),
             HuaweiFrame.TLV(tag: 0x03, value: BLEScanner.be4(start)),
             HuaweiFrame.TLV(tag: 0x04, value: BLEScanner.be4(now)),
         ])
-        log("  → GetSampleFrameCount window=last \(BLEScanner.hrWindowSeconds/3600)h [\(start)..\(now)]")
+        log("  → GetSampleFrameCount window=[\(start)..\(now)]")
         sendEncryptedRaw(service: 0x07, command: 0x0A, inner: inner, label: "GetSampleFrameCount")
     }
 
@@ -1079,6 +1121,7 @@ extension BLEScanner {
             let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm"
             log("\n❤️  Heart rate: \(l.hr) bpm   (recorded \(fmt.string(from: date)))")
             hrReadings += 1
+            advanceCursor(toNewest: l.ts)
             scheduleExit(0)
         } else {
             hrFrameCursor -= 1
@@ -1106,6 +1149,7 @@ extension BLEScanner {
         }
         if let l = sorted.last {
             log("\n🫁 Latest: \(l.value)% SpO₂ (\(fmt.string(from: Date(timeIntervalSince1970: TimeInterval(l.key)))))")
+            advanceCursor(toNewest: l.key)
         }
         scheduleExit(0)
     }
@@ -1621,6 +1665,7 @@ extension BLEScanner {
             if !values.isEmpty { dictRecords.append((ts: UInt32(tsMillis / 1000), values: values)) }
         }
 
+        dictMaxMillisSeen = max(dictMaxMillisSeen, maxMillis)
         // Continue from just past the newest record. Stop if the cursor can't advance
         // (watch returned only older/equal records) or after a sane request cap.
         if maxMillis == 0 || dictRequests >= 50 {
@@ -1677,6 +1722,7 @@ extension BLEScanner {
         default:
             break
         }
+        if dictMaxMillisSeen > 0 { advanceCursor(toNewest: UInt32(dictMaxMillisSeen / 1000)) }
         scheduleExit(0)
     }
 

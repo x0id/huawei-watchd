@@ -76,6 +76,14 @@ func usage() -> Never {
       watchd monitor "WATCH D"          # silent re-auth, then idle & log inbound frames (take a reading to test for pushes)
       watchd connect 1A2B3C4D-...-...   # match by CoreBluetooth id from scan
 
+    INCREMENTAL PULL (hr, spo2, bp, skintemp):
+      • --incremental     resume from the per-metric cursor in ~/.watchd/cursors.json,
+                          then advance it to the newest sample pulled. First run (no
+                          cursor) falls back to the default window and sets the cursor.
+      • --reset-cursor    forget this metric's cursor first (fall back to the default).
+        Timestamp-idempotent downstream, so a small boundary overlap is harmless.
+        steps (a daily snapshot) and the file reads (sleep/stress/hrv) don't support it.
+
     NOTES:
       • The watch must be awake and NOT currently connected to a phone, or it
         won't advertise. Toggle Bluetooth off on the paired phone first.
@@ -144,6 +152,15 @@ func takeTimeout(default def: TimeInterval) -> TimeInterval {
 guard let command = args.first else { usage() }
 args.removeFirst()
 
+// Incremental-pull flags (apply only to the start-time transports: hr, spo2, bp, skintemp).
+let incremental = args.contains("--incremental")
+let resetCursor = args.contains("--reset-cursor")
+args.removeAll { $0 == "--incremental" || $0 == "--reset-cursor" }
+let incrementalCommands: Set<String> = ["hr", "spo2", "bp", "skintemp"]
+if (incremental || resetCursor) && !incrementalCommands.contains(command) {
+    log("note: --incremental/--reset-cursor apply only to \(incrementalCommands.sorted().joined(separator: ", ")); ignoring for \(command).")
+}
+
 // The scanner MUST be held at top-level scope. If it were a local inside the
 // switch, it would be deallocated the instant the switch finished — releasing the
 // CBCentralManager, which checks out of bluetoothd before any state callback can
@@ -211,14 +228,14 @@ case "hr":
     guard let target = args.first(where: { !$0.hasPrefix("--") }) else {
         log("hr needs a peripheral id or name substring.\n"); usage()
     }
-    scanner = BLEScanner(mode: .hr(target: target), timeout: timeout)
+    scanner = BLEScanner(mode: .hr(target: target), timeout: timeout, incremental: incremental, resetCursor: resetCursor)
 
 case "bp":
     let timeout = takeTimeout(default: 30) // silent re-auth + a P2P DataDictionarySync walk
     guard let target = args.first(where: { !$0.hasPrefix("--") }) else {
         log("bp needs a peripheral id or name substring.\n"); usage()
     }
-    scanner = BLEScanner(mode: .bp(target: target), timeout: timeout)
+    scanner = BLEScanner(mode: .bp(target: target), timeout: timeout, incremental: incremental, resetCursor: resetCursor)
 
 case "hrv":
     let timeout = takeTimeout(default: 40) // silent re-auth + a file download (RRI file, shared with stress)
@@ -232,14 +249,14 @@ case "spo2":
     guard let target = args.first(where: { !$0.hasPrefix("--") }) else {
         log("spo2 needs a peripheral id or name substring.\n"); usage()
     }
-    scanner = BLEScanner(mode: .spo2(target: target), timeout: timeout)
+    scanner = BLEScanner(mode: .spo2(target: target), timeout: timeout, incremental: incremental, resetCursor: resetCursor)
 
 case "skintemp":
     let timeout = takeTimeout(default: 30) // silent re-auth + a P2P DataDictionarySync walk
     guard let target = args.first(where: { !$0.hasPrefix("--") }) else {
         log("skintemp needs a peripheral id or name substring.\n"); usage()
     }
-    scanner = BLEScanner(mode: .skintemp(target: target), timeout: timeout)
+    scanner = BLEScanner(mode: .skintemp(target: target), timeout: timeout, incremental: incremental, resetCursor: resetCursor)
 
 case "steps":
     let timeout = takeTimeout(default: 25) // silent re-auth + one FitnessTotals round-trip

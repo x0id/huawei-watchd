@@ -65,4 +65,49 @@ enum Identity {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? id.uuidString.data(using: .utf8)?.write(to: peripheralFile)
     }
+
+    // MARK: Incremental-sync cursors
+    //
+    // A per-metric "last-synced" Unix timestamp (seconds), so `--incremental` pulls can
+    // resume just past the newest sample already seen instead of re-reading a fixed
+    // window / the full history each run. Stored as one small JSON object keyed by metric
+    // name ("hr", "spo2", "bp", "skintemp") under ~/.watchd/cursors.json. The watch keeps
+    // no per-client cursor of its own, so this is entirely client-side bookkeeping.
+
+    private static var cursorsFile: URL { dir.appendingPathComponent("cursors.json") }
+
+    private static func loadCursors() -> [String: Double] {
+        guard let data = try? Data(contentsOf: cursorsFile),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let dict = obj as? [String: Any] else { return [:] }
+        var out: [String: Double] = [:]
+        for (k, v) in dict { if let n = v as? NSNumber { out[k] = n.doubleValue } }
+        return out
+    }
+
+    private static func writeCursors(_ cursors: [String: Double]) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: cursors,
+                                                  options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: cursorsFile)
+        }
+    }
+
+    /// The stored cursor for `metric`, or nil if none (or non-positive).
+    static func loadCursor(_ metric: String) -> UInt32? {
+        guard let v = loadCursors()[metric], v > 0, v <= Double(UInt32.max) else { return nil }
+        return UInt32(v)
+    }
+
+    /// Persist `ts` (Unix seconds) as the cursor for `metric`.
+    static func saveCursor(_ metric: String, _ ts: UInt32) {
+        var c = loadCursors(); c[metric] = Double(ts); writeCursors(c)
+    }
+
+    /// Forget the cursor for `metric` (so the next pull falls back to its default window).
+    static func clearCursor(_ metric: String) {
+        var c = loadCursors()
+        guard c.removeValue(forKey: metric) != nil else { return }
+        writeCursors(c)
+    }
 }
