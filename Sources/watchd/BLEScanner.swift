@@ -15,6 +15,7 @@ enum Mode {
     case hrv(target: String)           // silent re-auth, fetch recorded HRV (P2P DataDictionarySync class 500044)
     case spo2(target: String)          // silent re-auth, fetch recorded SpO2 (FitnessData samples, bitmap2 bit 0x01)
     case skintemp(target: String)      // silent re-auth, fetch recorded skin temperature (P2P DataDictionarySync class 400012)
+    case steps(target: String)         // silent re-auth, read today's step/calorie/distance totals (FitnessData 0x07/0x03)
 }
 
 /// Default phone model we present to the watch in SecurityNegotiation (tag 7).
@@ -82,6 +83,7 @@ final class BLEScanner: NSObject {
     private var dictRequests = 0     // continuation requests sent (loop guard)
     private var dictReported = false // results printed / sync finished
     private var dictRecords: [(ts: UInt32, values: [UInt32: Double])] = []
+    private var stepsReported = false // FitnessTotals printed (steps mode)
 
     /// The target id/name for any mode that connects to one peripheral.
     private var targetString: String? {
@@ -89,7 +91,7 @@ final class BLEScanner: NSObject {
         case .scan: return nil
         case .connect(let t), .linkParams(let t), .secneg(let t), .pincode(let t),
              .pair(let t), .reconnect(let t), .battery(let t), .hr(let t), .bp(let t), .hrv(let t),
-             .spo2(let t), .skintemp(let t): return t
+             .spo2(let t), .skintemp(let t), .steps(let t): return t
         }
     }
 
@@ -98,7 +100,7 @@ final class BLEScanner: NSObject {
     /// bonded-peripheral retrieval path and skip GetPincode.
     private var silentAuth: Bool {
         switch mode {
-        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp: return true
+        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps: return true
         default: return false
         }
     }
@@ -239,6 +241,18 @@ final class BLEScanner: NSObject {
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
             exit(2)
+        case .steps:
+            if stepsReported { exit(0) }
+            if postAuthSent {
+                log("\nThe activity-totals request was sent but no complete reply arrived (\(Int(timeout))s).")
+                log("The raw frames above show what the watch returned.")
+                exit(2)
+            }
+            log("\nTimed out before requesting activity totals (\(Int(timeout))s).")
+            if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
+            else { log("op2 was in progress but didn't complete.") }
+            if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
+            exit(2)
         }
     }
 
@@ -344,7 +358,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         // Remember the CoreBluetooth identifier so a later silent reconnect can retrieve
         // the bonded peripheral directly (it won't be advertising a scannable name).
         switch mode {
-        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp: Identity.savePeripheralId(peripheral.identifier)
+        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps: Identity.savePeripheralId(peripheral.identifier)
         default: break
         }
         peripheral.discoverServices(nil)
@@ -401,7 +415,8 @@ extension BLEScanner: CBPeripheralDelegate {
             log("\nGATT dump complete. Look for a service in the 0xFExx range with a")
             log("write-without-response + notify characteristic pair — that's the sync channel.")
             exit(0)
-        case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp:
+        case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp,
+             .steps:
             beginLinkParams(peripheral)
         }
     }
@@ -525,7 +540,8 @@ extension BLEScanner {
             }
             interpretLinkParams(frame)
             switch mode {
-            case .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp:
+            case .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp,
+                 .steps:
                 sendSecurityNegotiation(fromLinkParams: frame)
                 return // wait for the SecurityNegotiation reply; don't exit
             default:
@@ -542,7 +558,7 @@ extension BLEScanner {
             case .pincode, .pair:
                 sendPinCodeRequest()
                 return // wait for the PinCode reply; don't exit
-            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp:
+            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps:
                 startReconnect()
                 return // silent modes skip GetPincode; go straight to HiChain op2
             default:
@@ -594,6 +610,7 @@ extension BLEScanner {
         if !sessionKey.isEmpty {
             switch mode {
             case .hr, .spo2: onSampleHistory(frame); return
+            case .steps:     onFitnessTotals(frame); return
             default: break
             }
         }
@@ -652,6 +669,11 @@ extension BLEScanner {
             postAuthSent = true
             log("\n── Reading recorded blood oxygen (FitnessData history) ──")
             sendSampleCount()
+            return
+        case .steps:
+            postAuthSent = true
+            log("\n── Reading today's activity totals (FitnessData) ──")
+            sendFitnessTotals()
             return
         default: break
         }
@@ -761,6 +783,7 @@ extension BLEScanner {
         // it to the sample handler too (the usual replies are on 0x07, handled in dispatch).
         switch mode {
         case .hr, .spo2: onSampleHistory(frame); return
+        case .steps:     onFitnessTotals(frame); return
         default: break
         }
 
@@ -967,6 +990,44 @@ extension BLEScanner {
         if let l = sorted.last {
             log("\n🫁 Latest: \(l.value)% SpO₂ (\(fmt.string(from: Date(timeIntervalSince1970: TimeInterval(l.key)))))")
         }
+        scheduleExit(0)
+    }
+
+    // MARK: - Activity totals (steps) — FitnessData 0x07/0x03
+
+    /// FitnessTotals request (0x07/0x03): a single tag 0x01 (empty). The watch replies
+    /// with today's cumulative steps / calories / distance.
+    private func sendFitnessTotals() {
+        let inner = HuaweiFrame.serializeTLVs([HuaweiFrame.TLV(tag: 0x01, value: [])])
+        log("  → GetFitnessTotals (today's steps/calories/distance)")
+        sendEncryptedRaw(service: 0x07, command: 0x03, inner: inner, label: "GetFitnessTotals")
+    }
+
+    /// Parse the FitnessTotals reply: 0x81 → repeated 0x83 { 0x05 steps(4B), 0x06 calories(2B),
+    /// 0x07 distance(4B, metres) }, summed across the per-activity-type containers.
+    private func onFitnessTotals(_ frame: HuaweiFrame.Frame) {
+        guard frame.command == 0x03 else { return } // ignore any unrelated 0x07 push
+        guard !stepsReported else { return }
+        guard let outerV = frame.tlvs.first(where: { $0.tag == 0x81 })?.value else {
+            log("  (no 0x81 container in FitnessTotals reply — see raw TLVs above)")
+            scheduleExit(2); return
+        }
+        let outer = HuaweiFrame.parseTLVs(outerV, from: 0)
+        var steps = 0, calories = 0, distance = 0
+        for c in outer where c.tag == 0x83 {
+            let sub = HuaweiFrame.parseTLVs(c.value, from: 0)
+            func u(_ tag: UInt8) -> Int { sub.first { $0.tag == tag }?.value.reduce(0) { ($0 << 8) | Int($1) } ?? 0 }
+            steps += u(0x05); calories += u(0x06); distance += u(0x07)
+        }
+        stepsReported = true
+        log("\n👟 Steps today: \(steps)")
+        let km = Double(distance) / 1000.0
+        if distance >= 1000 {
+            log("   Distance:  \(String(format: "%.2f", km)) km")
+        } else {
+            log("   Distance:  \(distance) m")
+        }
+        log("   Calories:  \(calories) kcal")
         scheduleExit(0)
     }
 

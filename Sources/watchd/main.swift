@@ -50,6 +50,7 @@ func usage() -> Never {
       watchd hrv <uuid|name-substring> [--timeout <s>]
       watchd spo2 <uuid|name-substring> [--timeout <s>]
       watchd skintemp <uuid|name-substring> [--timeout <s>]
+      watchd steps <uuid|name-substring> [--timeout <s>]
 
     EXAMPLES:
       watchd scan                       # show likely Huawei devices (★)
@@ -66,6 +67,7 @@ func usage() -> Never {
       watchd hrv "WATCH D"              # silent re-auth, read recorded HRV (RMSSD) history
       watchd spo2 "WATCH D"             # silent re-auth, read recorded blood-oxygen (SpO2) history
       watchd skintemp "WATCH D"         # silent re-auth, read recorded skin-temperature history
+      watchd steps "WATCH D"            # silent re-auth, read today's steps / calories / distance
       watchd connect 1A2B3C4D-...-...   # match by CoreBluetooth id from scan
 
     NOTES:
@@ -232,6 +234,13 @@ case "skintemp":
         log("skintemp needs a peripheral id or name substring.\n"); usage()
     }
     scanner = BLEScanner(mode: .skintemp(target: target), timeout: timeout)
+
+case "steps":
+    let timeout = takeTimeout(default: 25) // silent re-auth + one FitnessTotals round-trip
+    guard let target = args.first(where: { !$0.hasPrefix("--") }) else {
+        log("steps needs a peripheral id or name substring.\n"); usage()
+    }
+    scanner = BLEScanner(mode: .steps(target: target), timeout: timeout)
 
 case "selftest":
     runSelfTest() // exits
