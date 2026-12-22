@@ -54,6 +54,7 @@ func usage() -> Never {
       watchd sleep <uuid|name-substring> [--timeout <s>]
       watchd stress <uuid|name-substring> [--timeout <s>]
       watchd monitor <uuid|name-substring> [--timeout <s>]
+      watchd settime <uuid|name-substring> [--timeout <s>]
 
     EXAMPLES:
       watchd scan                       # show likely Huawei devices (★)
@@ -74,6 +75,7 @@ func usage() -> Never {
       watchd sleep "WATCH D"            # silent re-auth, download & report last night's sleep
       watchd stress "WATCH D"           # silent re-auth, download & report recorded stress readings
       watchd monitor "WATCH D"          # silent re-auth, then idle & log inbound frames (take a reading to test for pushes)
+      watchd settime "WATCH D"          # silent re-auth, then push the Mac's clock + timezone to the watch
       watchd connect 1A2B3C4D-...-...   # match by CoreBluetooth id from scan
 
     INCREMENTAL PULL (hr, spo2, bp, skintemp):
@@ -285,6 +287,13 @@ case "monitor":
         log("monitor needs a peripheral id or name substring.\n"); usage()
     }
     scanner = BLEScanner(mode: .monitor(target: target), timeout: timeout)
+
+case "settime":
+    let timeout = takeTimeout(default: 25) // silent re-auth + two quick SetTime/SetTimeZone round-trips
+    guard let target = args.first(where: { !$0.hasPrefix("--") }) else {
+        log("settime needs a peripheral id or name substring.\n"); usage()
+    }
+    scanner = BLEScanner(mode: .settime(target: target), timeout: timeout)
 
 case "selftest":
     runSelfTest() // exits

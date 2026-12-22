@@ -19,6 +19,7 @@ enum Mode {
     case sleep(target: String)         // silent re-auth, download sleep_state.bin over service 0x2c, report sleep periods
     case stress(target: String)        // silent re-auth, download rrisqi_data.bin over service 0x2c, report stress readings
     case monitor(target: String)       // silent re-auth, run the connect-time init, then idle and log every inbound frame (to see if the watch pushes new measurements)
+    case settime(target: String)       // silent re-auth, push the Mac's clock + timezone to the watch (SetTime 0x01/0x05 + SetTimeZone 0x01/0x32)
 }
 
 /// Default phone model we present to the watch in SecurityNegotiation (tag 7).
@@ -101,6 +102,11 @@ final class BLEScanner: NSObject {
     private var stressReported = false  // results printed / download finished (stress)
     private var hrvReported = false     // results printed / download finished (hrv, from the stress/RRI file)
     private var pushCandidateCount = 0  // monitor mode: watch-initiated frames seen with no request from us
+    // settime mode (push the Mac clock + timezone to the watch).
+    private var settimeWhen: Date?      // the instant we sent to the watch (for reporting)
+    private var settimeAckSet = false   // SetTime (0x05) acked OK
+    private var settimeAckZone = false  // SetTimeZone (0x32) acked OK
+    private var settimeReported = false
 
     /// The target id/name for any mode that connects to one peripheral.
     private var targetString: String? {
@@ -109,7 +115,7 @@ final class BLEScanner: NSObject {
         case .connect(let t), .linkParams(let t), .secneg(let t), .pincode(let t),
              .pair(let t), .reconnect(let t), .battery(let t), .hr(let t), .bp(let t), .hrv(let t),
              .spo2(let t), .skintemp(let t), .steps(let t), .sleep(let t), .stress(let t),
-             .monitor(let t): return t
+             .monitor(let t), .settime(let t): return t
         }
     }
 
@@ -118,7 +124,7 @@ final class BLEScanner: NSObject {
     /// bonded-peripheral retrieval path and skip GetPincode.
     private var silentAuth: Bool {
         switch mode {
-        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress, .monitor: return true
+        case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress, .monitor, .settime: return true
         default: return false
         }
     }
@@ -345,6 +351,18 @@ final class BLEScanner: NSObject {
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
             exit(2)
+        case .settime:
+            if settimeReported { exit(0) }
+            if postAuthSent {
+                log("\nSetTime/SetTimeZone were sent but no success ack arrived before the window closed (\(Int(timeout))s).")
+                log("  Partial: SetTime \(settimeAckSet ? "ok" : "—"), SetTimeZone \(settimeAckZone ? "ok" : "—"). The watch may still have applied the clock — check it.")
+                exit(settimeAckSet ? 0 : 2)
+            }
+            log("\nTimed out before syncing the clock (\(Int(timeout))s).")
+            if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
+            else { log("op2 was in progress but didn't complete.") }
+            if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
+            exit(2)
         case .monitor:
             if postAuthSent {
                 log("\n── Monitor window elapsed (\(Int(timeout))s) ──")
@@ -467,7 +485,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         // Remember the CoreBluetooth identifier so a later silent reconnect can retrieve
         // the bonded peripheral directly (it won't be advertising a scannable name).
         switch mode {
-        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress, .monitor: Identity.savePeripheralId(peripheral.identifier)
+        case .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress, .monitor, .settime: Identity.savePeripheralId(peripheral.identifier)
         default: break
         }
         peripheral.discoverServices(nil)
@@ -525,7 +543,7 @@ extension BLEScanner: CBPeripheralDelegate {
             log("write-without-response + notify characteristic pair — that's the sync channel.")
             exit(0)
         case .linkParams, .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp,
-             .steps, .sleep, .stress, .monitor:
+             .steps, .sleep, .stress, .monitor, .settime:
             beginLinkParams(peripheral)
         }
     }
@@ -659,7 +677,7 @@ extension BLEScanner {
             interpretLinkParams(frame)
             switch mode {
             case .secneg, .pincode, .pair, .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp,
-                 .steps, .sleep, .stress, .monitor:
+                 .steps, .sleep, .stress, .monitor, .settime:
                 sendSecurityNegotiation(fromLinkParams: frame)
                 return // wait for the SecurityNegotiation reply; don't exit
             default:
@@ -676,7 +694,7 @@ extension BLEScanner {
             case .pincode, .pair:
                 sendPinCodeRequest()
                 return // wait for the PinCode reply; don't exit
-            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress, .monitor:
+            case .reconnect, .battery, .hr, .bp, .hrv, .spo2, .skintemp, .steps, .sleep, .stress, .monitor, .settime:
                 startReconnect()
                 return // silent modes skip GetPincode; go straight to HiChain op2
             default:
@@ -853,6 +871,8 @@ extension BLEScanner {
             log("\n── Monitor: running the connect-time init, then idling to watch for pushes ──")
             log("  Once the init settles (≈15s), TAKE A BP READING ON THE WATCH. Any frame flagged")
             log("  ⚡️ below is watch-initiated with no request from us — that's a push.")
+        } else if case .settime = mode {
+            log("\n── Syncing the watch clock (SetTime + SetTimeZone) ──")
         } else {
             log("\n── Post-auth channel (AES-GCM) — driving the first-pair init ──")
             log("  ⚠️  Leave the watch alone — do NOT disconnect it. Watch for a \"paired\" confirmation.")
@@ -879,6 +899,15 @@ extension BLEScanner {
         } else if case .battery = mode {
             // The channel is already proven by op2; one GetBatteryLevel is all we need.
             initQueue = [rep(0x01, 0x08, "GetBatteryLevel", "0100")]
+        } else if case .settime = mode {
+            // Channel proven by op2; push our clock + timezone, nothing else. Capture the
+            // instant once so both frames and the report agree on it.
+            let when = Date(); let zone = TimeZone.current
+            settimeWhen = when
+            initQueue = [
+                dyn(0x01, 0x05, "SetTime") { HuaweiFrame.serializeTLVs(HuaweiFrame.timeRequestTLVs(now: when, timeZone: zone)) },
+                dyn(0x01, 0x32, "SetTimeZone") { HuaweiFrame.serializeTLVs(HuaweiFrame.setTimeZoneTLVs(now: when, timeZone: zone)) },
+            ]
         } else {
             // Stage 1: replay the official-app first-pair init (DeviceConfig + 0x1a/0x27
             // handshakes), in the captured order, with the captured payloads. SetTime /
@@ -958,6 +987,21 @@ extension BLEScanner {
             return
         }
 
+        // settime mode: SetTime (0x05) and SetTimeZone (0x32) each ack with a result code.
+        // Record each, and report once both have come back (the watch sends them in order).
+        if case .settime = mode, frame.command == HuaweiFrame.cmdTime || frame.command == 0x32 {
+            let ok = frame.tlvs.first(where: { $0.tag == HuaweiFrame.resultTag })?.value == HuaweiFrame.successCode
+            if frame.command == HuaweiFrame.cmdTime {
+                settimeAckSet = ok
+                log(ok ? "  ✓ SetTime accepted" : "  ⚠️  SetTime was not accepted (see raw TLVs above)")
+            } else {
+                settimeAckZone = ok
+                log(ok ? "  ✓ SetTimeZone accepted" : "  ⚠️  SetTimeZone was not accepted (see raw TLVs above)")
+            }
+            if settimeAckSet && settimeAckZone { reportSetTime() }
+            return
+        }
+
         if frame.command == HuaweiFrame.cmdProductInfo, !postAuthConfirmed {
             postAuthConfirmed = true
             func str(_ t: UInt8) -> String? {
@@ -998,6 +1042,22 @@ extension BLEScanner {
             log("  ↩ reply/event 0x\(String(frame.command, radix: 16)) "
                 + "(\(frame.tlvs.prefix(6).map { "t\($0.tag)=\($0.value.hexString)" }.joined(separator: " ")))")
         }
+    }
+
+    /// Report the result of `settime` once both SetTime and SetTimeZone have acked, then exit.
+    private func reportSetTime() {
+        guard !settimeReported else { return }
+        settimeReported = true
+        let when = settimeWhen ?? Date()
+        let zone = TimeZone.current
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        fmt.timeZone = zone
+        let offMin = zone.secondsFromGMT(for: when) / 60
+        let sign = offMin < 0 ? "-" : "+"
+        let offStr = String(format: "%@%02d:%02d", sign, abs(offMin) / 60, abs(offMin) % 60)
+        log("\n🕐 Watch clock synced to \(fmt.string(from: when)) (\(zone.identifier), UTC\(offStr)).")
+        scheduleExit(0)
     }
 
     /// Window (seconds back from now) that `hr`/`spo2` query for recorded samples.
