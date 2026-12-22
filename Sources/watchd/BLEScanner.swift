@@ -12,7 +12,7 @@ enum Mode {
     case battery(target: String)       // silent re-auth, then read the battery level and exit
     case hr(target: String)            // silent re-auth, enable real-time HR, print the first reading
     case bp(target: String)            // silent re-auth, fetch recorded blood pressure (P2P DataDictionarySync)
-    case hrv(target: String)           // silent re-auth, fetch recorded HRV (P2P DataDictionarySync class 500044)
+    case hrv(target: String)           // silent re-auth, download rrisqi_data.bin over service 0x2c, compute HRV (RMSSD) from its per-reading HRV features
     case spo2(target: String)          // silent re-auth, fetch recorded SpO2 (FitnessData samples, bitmap2 bit 0x01)
     case skintemp(target: String)      // silent re-auth, fetch recorded skin temperature (P2P DataDictionarySync class 400012)
     case steps(target: String)         // silent re-auth, read today's step/calorie/distance totals (FitnessData 0x07/0x03)
@@ -95,6 +95,7 @@ final class BLEScanner: NSObject {
     private var fileReqSize = 0         // size of the current RequestBlock
     private var sleepReported = false   // results printed / download finished (sleep)
     private var stressReported = false  // results printed / download finished (stress)
+    private var hrvReported = false     // results printed / download finished (hrv, from the stress/RRI file)
 
     /// The target id/name for any mode that connects to one peripheral.
     private var targetString: String? {
@@ -239,7 +240,7 @@ final class BLEScanner: NSObject {
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
             exit(2)
-        case .bp, .hrv, .skintemp:
+        case .bp, .skintemp:
             if dictReported { exit(0) }
             if postAuthSent {
                 log("\nThe \(dictLabel) sync request was sent but no complete reply arrived (\(Int(timeout))s).")
@@ -272,6 +273,18 @@ final class BLEScanner: NSObject {
                 exit(2)
             }
             log("\nTimed out before starting the sleep download (\(Int(timeout))s).")
+            if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
+            else { log("op2 was in progress but didn't complete.") }
+            if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
+            exit(2)
+        case .hrv:
+            if hrvReported { exit(0) }
+            if postAuthSent {
+                log("\nThe HRV download started but didn't finish (\(Int(timeout))s).")
+                log("Got \(fileBuf.count)/\(fileSize) bytes. The raw frames above show what the watch returned.")
+                exit(2)
+            }
+            log("\nTimed out before starting the HRV download (\(Int(timeout))s).")
             if hichain == nil { log("Stalled before HiChain op2 started (preamble incomplete).") }
             else { log("op2 was in progress but didn't complete.") }
             if !rxBuffer.isEmpty { log("Partial bytes buffered: \(rxBuffer.hexString)") }
@@ -642,16 +655,17 @@ extension BLEScanner {
         // DataDictionarySync data push for the requested class.
         if !sessionKey.isEmpty, frame.service == 0x34 {
             switch mode {
-            case .bp, .hrv, .skintemp: onP2PDictSync(frame); return
+            case .bp, .skintemp: onP2PDictSync(frame); return
             default: break
             }
         }
 
-        // sleep mode: the file-download handshake (Init/FileInfo/Complete) rides service
-        // 0x2c. Block data (0x2c/0x05) was already handled raw in handle() above.
+        // sleep/stress/hrv modes: the file-download handshake (Init/FileInfo/Complete) rides
+        // service 0x2c. Block data (0x2c/0x05) was already handled raw in handle() above.
+        // (hrv reuses the stress/RRI file: same download, different fields reported.)
         if !sessionKey.isEmpty, frame.service == 0x2C {
             switch mode {
-            case .sleep, .stress: onFileDownload(frame); return
+            case .sleep, .stress, .hrv: onFileDownload(frame); return
             default: break
             }
         }
@@ -738,15 +752,20 @@ extension BLEScanner {
             log("\n── Downloading stress data (rrisqi_data.bin over service 0x2c) ──")
             startFileDownload()
             return
+        case .hrv:
+            postAuthSent = true
+            log("\n── Downloading HRV data (rrisqi_data.bin over service 0x2c) ──")
+            startFileDownload()
+            return
         default: break
         }
 
-        // bp/hrv/skintemp fetch recorded class history over the P2P DataDictionarySync channel.
+        // bp/skintemp fetch recorded class history over the P2P DataDictionarySync channel.
         switch mode {
-        case .bp, .hrv, .skintemp:
+        case .bp, .skintemp:
             postAuthSent = true
             log("\n── Reading \(dictLabel) (P2P DataDictionarySync) ──")
-            // BP/HRV are logged sparsely, so walk the full stored history (start=0).
+            // BP is logged sparsely, so walk the full stored history (start=0).
             // Skin temperature is sampled every minute — bound it to a recent window
             // so we don't pull (and print) days of per-minute data.
             var startMillis: UInt64 = 0
@@ -1118,6 +1137,7 @@ extension BLEScanner {
         switch mode {
         case .sleep:  return ("sleep_state.bin", BLEScanner.fileTypeSleepState, 7 * 24 * 3600)
         case .stress: return ("rrisqi_data.bin", BLEScanner.fileTypeRri, 24 * 3600)
+        case .hrv:    return ("rrisqi_data.bin", BLEScanner.fileTypeRri, 24 * 3600)
         default:      return nil
         }
     }
@@ -1143,6 +1163,7 @@ extension BLEScanner {
         switch mode {
         case .sleep:  parseAndReportSleep()
         case .stress: parseAndReportStress()
+        case .hrv:    parseAndReportHRV()
         default:      break
         }
     }
@@ -1347,6 +1368,76 @@ extension BLEScanner {
         scheduleExit(0)
     }
 
+    // MARK: - HRV (heart-rate variability) from the RRI file
+    //
+    // HRV rides the SAME file as stress (rrisqi_data.bin, fileType 0x10): each 66-byte
+    // entry stores, after the stress fields, 12 big-endian floats — the HRV features the
+    // watch computes from that window's R-R intervals. Order (re-derived from Gadgetbridge's
+    // HuaweiStressHRVCalculation.calculateHRV, which packs them identically):
+    //   [0] medianNNICount  [1] sdHR     [2] rangeNNI   [3] %VLF    [4] RMSSD (ms)
+    //   [5] medianNNI (ms)  [6] normVar  [7] HF power   [8] LF power [9] %LF   [10][11] 0
+    // RMSSD is the standard short-term HRV metric; mean HR follows from the median NN interval.
+
+    /// Read one big-endian IEEE-754 float from fileBuf at absolute offset `o`.
+    private func beFloat(_ o: Int) -> Float {
+        let bits = (UInt32(fileBuf[o]) << 24) | (UInt32(fileBuf[o+1]) << 16) | (UInt32(fileBuf[o+2]) << 8) | UInt32(fileBuf[o+3])
+        return Float(bitPattern: bits)
+    }
+
+    private func parseAndReportHRV() {
+        guard !hrvReported else { return }
+        var readings: [(ts: UInt32, rmssd: Double, meanHR: Int?)] = []
+        func be32(_ o: Int) -> UInt32 {
+            (UInt32(fileBuf[o]) << 24) | (UInt32(fileBuf[o+1]) << 16) | (UInt32(fileBuf[o+2]) << 8) | UInt32(fileBuf[o+3])
+        }
+        if fileBuf.count >= 12 {
+            let version = (Int(fileBuf[10]) << 8) | Int(fileBuf[11])
+            if version != 3 {
+                log("  (RRI file version \(version) — only version 3 is understood; not parsing)")
+            }
+        }
+        var i = 48
+        while i + 66 <= fileBuf.count {
+            let start = be32(i), end = be32(i + 4)
+            let rmssd = beFloat(i + 34)       // feature[4]
+            let medianNNI = beFloat(i + 38)   // feature[5], ms
+            i += 66
+            if start == 0 || end == 0 { continue }
+            // Keep only sane, finite RMSSD values (a few ms up to a few hundred ms).
+            guard rmssd.isFinite, rmssd > 0, rmssd < 1000 else { continue }
+            var hr: Int? = nil
+            if medianNNI.isFinite, medianNNI > 200, medianNNI < 3000 { hr = Int((60000.0 / Double(medianNNI)).rounded()) }
+            readings.append((ts: end, rmssd: Double(rmssd), meanHR: hr))
+        }
+        reportHRV(readings)
+    }
+
+    private func reportHRV(_ readings: [(ts: UInt32, rmssd: Double, meanHR: Int?)]) {
+        guard !hrvReported else { return }
+        hrvReported = true
+        if readings.isEmpty {
+            log("\n💓 No HRV readings in the last 24h.")
+            log("   HRV is derived from the watch's R-R intervals, recorded during rest/sleep with")
+            log("   automatic stress tracking enabled — wear the watch overnight, then retry.")
+            scheduleExit(0); return
+        }
+        let sorted = readings.sorted { $0.ts < $1.ts }
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        log("\n💓 Heart-rate variability (RMSSD) — \(sorted.count) reading(s) over the last 24h:")
+        for r in sorted {
+            let hr = r.meanHR.map { "   (~HR \($0) bpm)" } ?? ""
+            log("   \(fmt.string(from: Date(timeIntervalSince1970: TimeInterval(r.ts))))   \(String(format: "%5.1f", r.rmssd)) ms\(hr)")
+        }
+        let vals = sorted.map { $0.rmssd }
+        let avg = vals.reduce(0, +) / Double(vals.count)
+        log("\n   Range \(String(format: "%.1f", vals.min()!))–\(String(format: "%.1f", vals.max()!)) ms, average \(String(format: "%.1f", avg)) ms")
+        if let l = sorted.last {
+            let hr = l.meanHR.map { ", ~HR \($0) bpm" } ?? ""
+            log("💓 Latest: RMSSD \(String(format: "%.1f", l.rmssd)) ms\(hr) at \(fmt.string(from: Date(timeIntervalSince1970: TimeInterval(l.ts))))")
+        }
+        scheduleExit(0)
+    }
+
     /// Decode a FitnessData sample's bitmap-packed data into its fields.
     /// Layout (re-derived from Gadgetbridge, verified against the watch's own bytes):
     ///   byte0 = bitmap1. If bit 0x80 is set, byte1 = bitmap2 and the values start at byte2;
@@ -1399,13 +1490,11 @@ extension BLEScanner {
     private static let ddDstFp   = "SystemApp"
     // Data classes, sent as 3-byte big-endian values (as the app does).
     private static let bpClass:   [UInt8] = [0x00, 0x27, 0x12]  // 10002  blood pressure
-    private static let hrvClass:  [UInt8] = [0x07, 0xA1, 0x4C]  // 500044 heart-rate variability
     private static let tempClass: [UInt8] = [0x06, 0x1A, 0x8C]  // 400012 skin temperature
     // Sub-record metric ids (tag 0x09); values are 8-byte big-endian IEEE-754 doubles.
     private static let midSystolic:  UInt32 = 0x0000_07D6      // 2006
     private static let midDiastolic: UInt32 = 0x0000_07D7      // 2007
     private static let midPulse:     UInt32 = 0x0098_A069      // 10002537
-    private static let midHrvRmssd:  UInt32 = 0x1DCE_141F      // 500044831 (RMSSD, ms)
     private static let midSkinTemp:  UInt32 = 0x17D7_B48E      // 400012430 (skin temp, °C)
 
     private static func be8(_ v: UInt64) -> [UInt8] {
@@ -1418,7 +1507,6 @@ extension BLEScanner {
     private var dictClassBytes: [UInt8] {
         switch mode {
         case .bp:       return BLEScanner.bpClass
-        case .hrv:      return BLEScanner.hrvClass
         case .skintemp: return BLEScanner.tempClass
         default:        return []
         }
@@ -1426,7 +1514,6 @@ extension BLEScanner {
     private var dictLabel: String {
         switch mode {
         case .bp:       return "blood pressure"
-        case .hrv:      return "HRV"
         case .skintemp: return "skin temperature"
         default:        return "data"
         }
@@ -1535,22 +1622,6 @@ extension BLEScanner {
                 let dia = Int((l.values[BLEScanner.midDiastolic] ?? 0).rounded())
                 let pulse = Int((l.values[BLEScanner.midPulse] ?? 0).rounded())
                 log("\n❤️  Latest: \(sys)/\(dia) mmHg, pulse \(pulse) bpm (\(when(l.ts)))")
-            }
-        case .hrv:
-            let rows = sorted.filter { $0.values[BLEScanner.midHrvRmssd] != nil }
-            if rows.isEmpty {
-                log("\n💓 No HRV readings recorded on the watch (nothing to sync).")
-                log("   HRV is measured automatically during rest/sleep — wear the watch, then retry.")
-                scheduleExit(0); return
-            }
-            log("\n💓 Heart-rate variability (RMSSD) — \(rows.count) reading(s):")
-            for r in rows {
-                let rmssd = Int((r.values[BLEScanner.midHrvRmssd] ?? 0).rounded())
-                log("   \(rmssd) ms   (\(when(r.ts)))")
-            }
-            if let l = rows.last {
-                let rmssd = Int((l.values[BLEScanner.midHrvRmssd] ?? 0).rounded())
-                log("\n💓 Latest: RMSSD \(rmssd) ms (\(when(l.ts)))")
             }
         case .skintemp:
             let rows = sorted.filter { $0.values[BLEScanner.midSkinTemp] != nil }

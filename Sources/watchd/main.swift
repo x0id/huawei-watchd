@@ -66,7 +66,7 @@ func usage() -> Never {
       watchd battery "WATCH D"          # silent re-auth, then print the battery level
       watchd hr "WATCH D"               # silent re-auth, read the latest recorded heart rate
       watchd bp "WATCH D"               # silent re-auth, read recorded blood-pressure history
-      watchd hrv "WATCH D"              # silent re-auth, read recorded HRV (RMSSD) history
+      watchd hrv "WATCH D"              # silent re-auth, compute HRV (RMSSD) from the watch's R-R interval file
       watchd spo2 "WATCH D"             # silent re-auth, read recorded blood-oxygen (SpO2) history
       watchd skintemp "WATCH D"         # silent re-auth, read recorded skin-temperature history
       watchd steps "WATCH D"            # silent re-auth, read today's steps / calories / distance
@@ -219,7 +219,7 @@ case "bp":
     scanner = BLEScanner(mode: .bp(target: target), timeout: timeout)
 
 case "hrv":
-    let timeout = takeTimeout(default: 30) // silent re-auth + a P2P DataDictionarySync walk
+    let timeout = takeTimeout(default: 40) // silent re-auth + a file download (RRI file, shared with stress)
     guard let target = args.first(where: { !$0.hasPrefix("--") }) else {
         log("hrv needs a peripheral id or name substring.\n"); usage()
     }
